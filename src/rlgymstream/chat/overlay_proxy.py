@@ -159,6 +159,7 @@ def _parse_bot_info(d: dict) -> OverlayBotInfo:
         losses=d.get("losses", 0),
         logo_path=d.get("logo_path"),
         anchored=d.get("anchored", False),
+        settled=d.get("settled", True),
         rlbot_botpack=d.get("rlbot_botpack", False),
     )
 

@@ -1042,7 +1042,7 @@ function botShowcase(bot, team, isSolo) {
                     <div class="pre-bot-author">by ${escapeHtml(bot.author || "Unknown")} ${lang}</div>
                 </div>
                 <div class="pre-bot-mmr-box">
-                    <div class="pre-bot-mmr">${anchorIcon(bot)}${formatMMR(bot.mmr)}</div>
+                    <div class="pre-bot-mmr">${anchorIcon(bot)}${formatMMR(bot.mmr)}${settlingIcon(bot)}</div>
                     <div class="pre-bot-mmr-sub">MMR · ${record}</div>
                 </div>
             </div>
@@ -1183,9 +1183,15 @@ function renderScoreboard(m, state, el) {
     const deltas = m.mmr_deltas || {};
     const stats = m.post_match_stats || state.post_match_stats;
 
-    // Team display names (unique bot names per team)
-    const blueNames = [...new Set((m.team_blue || []).map(b => b.name))].join(" & ");
-    const orangeNames = [...new Set((m.team_orange || []).map(b => b.name))].join(" & ");
+    // Team display names: standard modes copy one bot into every slot, so
+    // show it once; solo-queue teams list every slot (A & B & B).
+    const isSolo = m.mode && m.mode.startsWith("solo_");
+    const teamLabel = team => {
+        const names = (team || []).map(b => b.name);
+        return (isSolo ? names : [...new Set(names)]).join(" & ");
+    };
+    const blueNames = teamLabel(m.team_blue);
+    const orangeNames = teamLabel(m.team_orange);
 
     // Validate stats players belong to the current match
     // Use global name counting (blue first, then orange) to match client keys.

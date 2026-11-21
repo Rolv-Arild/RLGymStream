@@ -501,6 +501,7 @@ def _build_match_state(
             losses=losses,
             logo_path=bot.logo_path,
             anchored=bot.id in _anchored,
+            settled=bot.id in _anchored or is_settled(r.sigma),
             rlbot_botpack=bot.rlbot_botpack,
         )
 

@@ -27,6 +27,7 @@ class OverlayBotInfo:
     losses: int = 0
     logo_path: str | None = None
     anchored: bool = False
+    settled: bool = True  # sigma at the floor (or anchored); False shows a "?"
     rlbot_botpack: bool = False
 
 
