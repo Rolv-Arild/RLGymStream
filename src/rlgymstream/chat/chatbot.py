@@ -93,6 +93,18 @@ SAME_ACCOUNT_AUTH_URL = ("http://localhost:4343/oauth?scopes=user:read:chat+user
                          "+channel:bot+channel:manage:redemptions&force_verify=true")
 
 
+def stored_tokens(path: str = ".tio.tokens.json") -> dict:
+    """Saved user tokens by user ID.  twitchio rewrites the file on shutdown
+    even when it holds no tokens, so an empty file means "not authorized"."""
+    import json
+    try:
+        with open(path, "rb") as fp:
+            data = json.load(fp)
+    except (FileNotFoundError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def auth_hint(config: AppConfig) -> str:
     """Which links to open to authorize the chatbot."""
     if config.match_request_cost <= 0:
@@ -917,19 +929,12 @@ class RLGymStreamBot(commands.Bot):
 
         Tokens are loaded from .tio.tokens.json by login() before this runs.
         """
-        import json
-
         await self.add_component(ChatCommands(self))
 
         owner_id = self._config.twitch_owner_id or self.bot_id
 
         # Read stored tokens to find which user IDs we have tokens for
-        try:
-            with open(".tio.tokens.json", "rb") as fp:
-                tokens = json.load(fp)
-        except FileNotFoundError:
-            tokens = {}
-            logger.info("No .tio.tokens.json found — authorize at %s", auth_hint(self._config))
+        tokens = stored_tokens()
 
         # Subscribe to chat for each stored user (except the bot itself)
         for user_id in tokens:
@@ -1169,6 +1174,12 @@ class RLGymStreamBot(commands.Bot):
             logger.info("Subscribed to chat for user %s", payload.user_id)
         except Exception as e:
             logger.warning("Failed to subscribe to chat for user %s: %s", payload.user_id, e)
+
+        # The channel owner just granted channel:manage:redemptions: offer
+        # match requests without waiting for a restart
+        owner_id = self._config.twitch_owner_id or self.bot_id
+        if str(payload.user_id) == str(owner_id) and self._reward is None:
+            await self._setup_match_requests(owner_id)
 
     async def event_command_error(self, payload: commands.CommandErrorPayload) -> None:
         if isinstance(payload.exception, commands.CommandNotFound):

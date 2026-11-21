@@ -70,11 +70,16 @@ async def run_chatbot() -> None:
         async with chatbot:
             overlay_proxy.start(overlay_url)
 
-            import os
-            need_auth = not os.path.exists(".tio.tokens.json")
+            # Serve the OAuth page (localhost:4343) while a needed account has
+            # no saved token: the bot, and the owner when match requests are on
+            from rlgymstream.chat.chatbot import stored_tokens
+            needed = {str(config.twitch_bot_id)}
+            if config.match_request_cost > 0:
+                needed.add(str(config.twitch_owner_id or config.twitch_bot_id))
+            need_auth = not needed <= set(stored_tokens())
             if need_auth:
                 from rlgymstream.chat.chatbot import auth_hint
-                logger.info("Authorize at %s", auth_hint(config))
+                logger.info("Missing Twitch authorization — open %s", auth_hint(config))
 
             await chatbot.start(with_adapter=need_auth)
             if chatbot.chat_lost:

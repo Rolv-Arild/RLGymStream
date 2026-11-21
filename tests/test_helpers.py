@@ -69,3 +69,15 @@ def test_stats_api_names_number_duplicates_across_teams():
 ])
 def test_find_json_end(buf, expected):
     assert StatsApiClient._find_json_end(buf) == expected
+
+
+def test_stored_tokens_treats_an_empty_file_as_unauthorized(tmp_path):
+    from rlgymstream.chat.chatbot import stored_tokens
+    path = tmp_path / ".tio.tokens.json"
+    assert stored_tokens(str(path)) == {}             # missing
+    path.write_text("{}")                             # what twitchio leaves behind
+    assert stored_tokens(str(path)) == {}
+    path.write_text("not json")
+    assert stored_tokens(str(path)) == {}
+    path.write_text('{"123": {"token": "t", "refresh": "r"}}')
+    assert list(stored_tokens(str(path))) == ["123"]
