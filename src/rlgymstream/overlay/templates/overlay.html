@@ -164,6 +164,65 @@
         .sb-clock { font-size: 28px; color: #f0f0f0; }
         .sb-clock.overtime { color: #f87171; }
         .sb-ot-label { font-size: 11px; color: #f87171; letter-spacing: 2px; margin-top: 2px; }
+        .sb-score { display: inline-block; }
+        .sb-score.pulse { animation: scorePulse 0.7s ease-out; }
+        @keyframes scorePulse {
+            0%   { transform: scale(1); }
+            25%  { transform: scale(1.35); text-shadow: 0 0 18px currentColor; }
+            100% { transform: scale(1); text-shadow: none; }
+        }
+
+        /* ── Goal banner + kickoff countdown (slot under the scoreboard) ──
+           With replays skipped the banner fills the ~4 s from goal to kickoff,
+           then the countdown takes its place. */
+        .sb-kickoff-slot { margin-top: 20px; display: flex; justify-content: center; }
+        .sb-kickoff-slot:empty { display: none; }
+        .goal-banner {
+            display: flex; flex-direction: column; align-items: center;
+            padding: 10px 40px 12px; border-radius: 12px; white-space: nowrap;
+            background: rgba(12, 6, 22, 0.9);
+            border-top: 3px solid var(--team);
+            box-shadow: 0 0 28px color-mix(in srgb, var(--team) 35%, transparent);
+            animation: bannerIn 0.28s cubic-bezier(.2, .9, .3, 1.3);
+        }
+        .goal-banner.blue   { --team: #3b82f6; --team-text: #60a5fa; }
+        .goal-banner.orange { --team: #f97316; --team-text: #fb923c; }
+        .goal-banner.out { animation: bannerOut 0.25s ease forwards; }
+        .goal-banner .gb-title {
+            font-family: 'Orbitron', sans-serif; font-weight: 700; font-size: 30px; letter-spacing: 8px;
+            margin-right: -8px;  /* balance the trailing letter-spacing */
+            color: var(--team-text); text-shadow: 0 0 14px color-mix(in srgb, var(--team) 60%, transparent);
+        }
+        .goal-banner .gb-scorer { font-size: 22px; font-weight: 600; line-height: 1.2; margin-top: 2px; }
+        .goal-banner .gb-detail { font-size: 13px; color: var(--text-dim); margin-top: 1px; }
+        .goal-banner .gb-speed { font-family: 'Orbitron', sans-serif; font-size: 12px; color: var(--gold); }
+        @keyframes bannerIn {
+            from { opacity: 0; transform: translateY(-14px) scale(0.92); }
+            to   { opacity: 1; transform: none; }
+        }
+        @keyframes bannerOut { to { opacity: 0; transform: translateY(-8px); } }
+        .kickoff-countdown {
+            min-width: 84px; padding: 10px 18px; border-radius: 12px; text-align: center;
+            font-family: 'Orbitron', sans-serif; font-weight: 700; font-size: 40px; line-height: 1;
+            color: var(--text); background: rgba(12, 6, 22, 0.88);
+            border: 1px solid rgba(168, 85, 247, 0.3);
+        }
+        .kickoff-countdown .cd-num { display: inline-block; animation: cdPop 0.9s ease-out forwards; }
+        .kickoff-countdown .cd-num.go {
+            font-size: 34px; letter-spacing: 4px; color: var(--gold); animation: cdGo 0.9s ease-out forwards;
+        }
+        @keyframes cdPop {
+            0%   { opacity: 0; transform: scale(1.6); }
+            18%  { opacity: 1; transform: scale(1); }
+            80%  { opacity: 1; }
+            100% { opacity: 0.25; transform: scale(0.94); }
+        }
+        @keyframes cdGo {
+            0%   { opacity: 0; transform: scale(1.5); }
+            18%  { opacity: 1; transform: scale(1); }
+            60%  { opacity: 1; }
+            100% { opacity: 0; transform: scale(1.08); }
+        }
 
         /* ── Bottom-left info (ball speed + event ticker) ── */
         .bottom-left-info {
@@ -506,6 +565,8 @@
     <div id="live-top-bar" class="scoreboard-wrapper" style="display:none;">
         <div id="sb-scoreboard" class="top-bar"></div>
         <div id="sb-mode-label" class="sb-mode-label"></div>
+        <!-- goal banner / kickoff countdown (one at a time) -->
+        <div id="sb-kickoff-slot" class="sb-kickoff-slot"></div>
     </div>
 
     <!-- live: bottom-left (event ticker + ball speed) -->
@@ -792,14 +853,105 @@ function _updateTopBar(game) {
         modeLabel.textContent = _currentMatch.mode_display || _currentMatch.mode || "";
     }
 
-    bar.innerHTML = `
-        <div class="sb-team blue"><span class="sb-score">${game.score_blue ?? 0}</span></div>
-        <div class="sb-center">
-            <div class="${clockClass}">${formatClock(game.time_seconds, isOT)}</div>
-            ${otLabel}
-        </div>
-        <div class="sb-team orange"><span class="sb-score">${game.score_orange ?? 0}</span></div>
+    if (!bar.querySelector(".sb-center")) {
+        bar.innerHTML = `
+            <div class="sb-team blue"><span class="sb-score"></span></div>
+            <div class="sb-center"></div>
+            <div class="sb-team orange"><span class="sb-score"></span></div>
+        `;
+    }
+    _setScore(bar.querySelector(".sb-team.blue .sb-score"), game.score_blue ?? 0);
+    _setScore(bar.querySelector(".sb-team.orange .sb-score"), game.score_orange ?? 0);
+    bar.querySelector(".sb-center").innerHTML = `
+        <div class="${clockClass}">${formatClock(game.time_seconds, isOT)}</div>
+        ${otLabel}
     `;
+}
+
+// Pulse a score digit when it goes up (not on first render or a new match's reset).
+function _setScore(el, score) {
+    const prev = el.textContent === "" ? null : Number(el.textContent);
+    if (prev === score) return;
+    el.textContent = score;
+    if (prev !== null && score > prev) {
+        el.classList.remove("pulse");
+        void el.offsetWidth;  // restart the animation
+        el.classList.add("pulse");
+    }
+}
+
+/* ── Goal banner + kickoff countdown ── */
+const _BANNER_MAX_AGE_S = 6;      // banner leaves on the countdown, or after this
+const _COUNTDOWN_SECONDS = 3;
+let _kickoffTimers = [];
+
+function _kickoffSlot() { return document.getElementById("sb-kickoff-slot"); }
+
+function _clearKickoffSlot() {
+    _kickoffTimers.forEach(clearTimeout);
+    _kickoffTimers = [];
+    const slot = _kickoffSlot();
+    if (slot) slot.innerHTML = "";
+}
+
+// Age of a server event in seconds (server and overlay share a clock).
+function _eventAge(evt) {
+    return evt.timestamp ? Math.max(0, Date.now() / 1000 - evt.timestamp) : 0;
+}
+
+function _showGoalBanner(evt) {
+    const age = _eventAge(evt);
+    if (age > _BANNER_MAX_AGE_S) return;  // old event replayed after a reload
+    const team = evt.team_num === 0 ? "blue" : evt.team_num === 1 ? "orange" : null;
+    if (!team) return;
+    _clearKickoffSlot();
+    const speed = evt.details?.goal_speed_kmh || 0;
+    const detail = [
+        evt.secondary ? `🤝 ${escapeHtml(evt.secondary)}` : "",
+        speed ? `<span class="gb-speed">${speed} kph</span>` : "",
+    ].filter(Boolean).join(" &nbsp;·&nbsp; ");
+    _kickoffSlot().innerHTML = `<div class="goal-banner ${team}">
+        <div class="gb-title">GOAL</div>
+        <div class="gb-scorer">${escapeHtml(evt.primary)}</div>
+        ${detail ? `<div class="gb-detail">${detail}</div>` : ""}
+    </div>`;
+    _kickoffTimers.push(setTimeout(_dismissGoalBanner, (_BANNER_MAX_AGE_S - age) * 1000));
+}
+
+function _dismissGoalBanner() {
+    const banner = _kickoffSlot()?.querySelector(".goal-banner:not(.out)");
+    if (!banner) return;
+    banner.classList.add("out");
+    banner.addEventListener("animationend", () => banner.remove(), { once: true });
+}
+
+function _showKickoffCountdown(evt) {
+    if (_eventAge(evt) >= _COUNTDOWN_SECONDS) return;  // over already (or replayed after a reload)
+    const slot = _kickoffSlot();
+    const hadBanner = !!slot.querySelector(".goal-banner");
+    _kickoffTimers.forEach(clearTimeout);
+    _kickoffTimers = [];
+    const start = () => {
+        slot.innerHTML = '<div class="kickoff-countdown"></div>';
+        const box = slot.firstElementChild;
+        const show = (txt, go) => { box.innerHTML = `<span class="cd-num${go ? " go" : ""}">${txt}</span>`; };
+        // Line the numbers up with the game's countdown, even if the event arrived late.
+        const elapsed = _eventAge(evt);
+        for (let n = _COUNTDOWN_SECONDS; n >= 1; n--) {
+            const at = _COUNTDOWN_SECONDS - n - elapsed;  // seconds from now
+            if (at <= -1) continue;                       // this number is already over
+            _kickoffTimers.push(setTimeout(() => show(String(n)), Math.max(0, at) * 1000));
+        }
+        const goAt = Math.max(0, _COUNTDOWN_SECONDS - elapsed) * 1000;
+        _kickoffTimers.push(setTimeout(() => show("GO!", true), goAt));
+        _kickoffTimers.push(setTimeout(() => box.remove(), goAt + 900));
+    };
+    if (hadBanner) {
+        _dismissGoalBanner();
+        _kickoffTimers.push(setTimeout(start, 250));
+    } else {
+        start();
+    }
 }
 
 let _lastBallSpeedKmh = 0;  // displayed ball speed
@@ -916,6 +1068,9 @@ function _updateTicker(events, totalEventCount) {
         else if (evt.event_type === "statfeed" && (evt.event_name === "Goal" || evt.event_name === "AerialGoal" || evt.event_name === "OvertimeGoal")) _onGoalScored();
         else if (evt.event_type === "countdown") _onCountdownBegin();
 
+        if (evt.event_type === "goal") _showGoalBanner(evt);
+        else if (evt.event_type === "countdown") _showKickoffCountdown(evt);
+
         // Don't render non-display events in the ticker
         if (evt.event_type === "countdown") continue;
 
@@ -955,6 +1110,7 @@ function _updateTicker(events, totalEventCount) {
 function renderPregame(m, state, el) {
     // Reset ticker count on new match
     _lastRenderedEventCount = 0;
+    _clearKickoffSlot();
 
     const h2h = state.head_to_head || {};
     const isSolo = m.mode && m.mode.startsWith("solo_");

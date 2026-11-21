@@ -220,7 +220,7 @@ The overlay is phase-aware and avoids in-game UI
 | Phase | What's shown |
 |---|---|
 | **Pre-match** | Full-screen showcase — bot names, authors, descriptions, fun facts, MMR, win/loss record, head-to-head (standard modes), and estimated win probabilities |
-| **Live** | Minimal badges in top-left (blue) and top-right (orange) showing bot names + MMR |
+| **Live** | Minimal badges in top-left (blue) and top-right (orange) showing bot names + MMR. Under the scoreboard, a goal banner (scorer, 🤝 assist, speed) stays up until the kickoff countdown (3 · 2 · 1 · GO!) replaces it |
 | **Post-match** | Badges remain visible with MMR gain/loss deltas (game shows its own scoreboard) |
 | **Idle** | Full-screen all-modes leaderboard (one column per mode) |
 
