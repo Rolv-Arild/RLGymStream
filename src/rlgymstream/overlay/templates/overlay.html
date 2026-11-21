@@ -883,6 +883,7 @@ function _setScore(el, score) {
 /* ── Goal banner + kickoff countdown ── */
 const _BANNER_MAX_AGE_S = 6;      // banner leaves on the countdown, or after this
 const _COUNTDOWN_SECONDS = 3;
+const _COUNTDOWN_LEAD_S = 1;      // cars sit at kickoff this long before the game shows "3"
 let _kickoffTimers = [];
 
 function _kickoffSlot() { return document.getElementById("sb-kickoff-slot"); }
@@ -925,8 +926,10 @@ function _dismissGoalBanner() {
     banner.addEventListener("animationend", () => banner.remove(), { once: true });
 }
 
+// The countdown event comes when the cars are placed at kickoff; the
+// game's 3-2-1 starts _COUNTDOWN_LEAD_S later.
 function _showKickoffCountdown(evt) {
-    if (_eventAge(evt) >= _COUNTDOWN_SECONDS) return;  // over already (or replayed after a reload)
+    if (_eventAge(evt) >= _COUNTDOWN_LEAD_S + _COUNTDOWN_SECONDS) return;  // over already (or replayed after a reload)
     const slot = _kickoffSlot();
     const hadBanner = !!slot.querySelector(".goal-banner");
     _kickoffTimers.forEach(clearTimeout);
@@ -936,7 +939,7 @@ function _showKickoffCountdown(evt) {
         const box = slot.firstElementChild;
         const show = (txt, go) => { box.innerHTML = `<span class="cd-num${go ? " go" : ""}">${txt}</span>`; };
         // Line the numbers up with the game's countdown, even if the event arrived late.
-        const elapsed = _eventAge(evt);
+        const elapsed = _eventAge(evt) - _COUNTDOWN_LEAD_S;
         for (let n = _COUNTDOWN_SECONDS; n >= 1; n--) {
             const at = _COUNTDOWN_SECONDS - n - elapsed;  // seconds from now
             if (at <= -1) continue;                       // this number is already over
@@ -946,11 +949,13 @@ function _showKickoffCountdown(evt) {
         _kickoffTimers.push(setTimeout(() => show("GO!", true), goAt));
         _kickoffTimers.push(setTimeout(() => box.remove(), goAt + 900));
     };
+    // The goal banner stays through the lead-in and leaves just before "3"
+    const startIn = Math.max(0, _COUNTDOWN_LEAD_S - _eventAge(evt)) * 1000;
     if (hadBanner) {
-        _dismissGoalBanner();
-        _kickoffTimers.push(setTimeout(start, 250));
+        _kickoffTimers.push(setTimeout(_dismissGoalBanner, Math.max(0, startIn - 250)));
+        _kickoffTimers.push(setTimeout(start, Math.max(startIn, 250)));
     } else {
-        start();
+        _kickoffTimers.push(setTimeout(start, startIn));
     }
 }
 
