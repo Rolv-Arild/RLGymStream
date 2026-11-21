@@ -92,6 +92,13 @@ function formatMMR(mmr) {
     return mmr != null ? String(mmr) : "—";
 }
 
+// "Match #123", or who requested it (requested matches aren't recorded)
+function matchLabel(m) {
+    return m.requested_by
+        ? `🎟️ Requested by ${escapeHtml(m.requested_by)}`
+        : `Match #${m.match_number}`;
+}
+
 function rankClass(rank) {
     if (rank === 1) return "gold";
     if (rank === 2) return "silver";

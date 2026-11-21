@@ -8,6 +8,7 @@ import threading
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
+from rlgymstream.match_requests import MatchRequestSlot
 from rlgymstream.stats_api.models import LiveMatchStats
 
 
@@ -46,6 +47,9 @@ class OverlayMatchState:
     win_probabilities: list[float] = field(default_factory=list)  # [p_blue, p_orange]
     mmr_deltas: dict[int, int] = field(default_factory=dict)  # bot_id → MMR change
     post_match_stats: dict | None = field(default=None)
+    # A viewer's channel-point request: not recorded or rated
+    requested_by: str = ""
+    request_id: str = ""
     updated_at: float = field(default_factory=time.time)
 
 
@@ -77,6 +81,7 @@ class OverlayState:
     session_matches: int = 0
     live_stats: LiveMatchStats | None = field(default=None, repr=False)
     post_match_stats: dict | None = field(default=None, repr=False)
+    match_requests: MatchRequestSlot = field(default_factory=MatchRequestSlot)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _version: int = 0
     _live_version: int = 0
@@ -148,6 +153,7 @@ class OverlayState:
                 "total_matches": self.total_matches,
                 "session_matches": self.session_matches,
                 "post_match_stats": self.post_match_stats,
+                "match_request": self.match_requests.to_dict(),
                 "version": self._version,
             }
             return json.dumps(data)

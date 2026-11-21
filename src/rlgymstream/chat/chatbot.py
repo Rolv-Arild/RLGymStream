@@ -20,6 +20,9 @@ Commands:
     !predict <MMR> vs <MMR>        — predict from raw MMR values
     !predict current               — win probability for current match
 
+Channel points: with [twitch] match_request_cost set, viewers can redeem
+"Request a match" (see rlgymstream.match_requests).
+
 All commands support "help" as an argument (e.g. !h2h help) to show usage.
 Mode shortcuts: 1v1, 2v2, 3v3, 1s, 2s, 3s, solo2v2, solo3v3, etc.
 
@@ -41,6 +44,9 @@ import twitchio  # noqa: F401 — needed at runtime for eventsub
 from twitchio import authentication, eventsub
 from twitchio.ext import commands
 
+from rlgymstream.match_requests import (
+    REWARD_PROMPT, REWARD_TITLE, MatchRequest, describe, parse_match_request,
+)
 from rlgymstream.matchmaking.ratings import is_settled
 
 if TYPE_CHECKING:
@@ -76,6 +82,41 @@ def _mmr(mu: float) -> int:
 
 
 MODES_HINT = "1v1, 2v2, 3v3, solo2v2, solo3v3"
+
+# Authorization links for the built-in OAuth adapter.  Redeeming "Request a
+# match" also needs the channel owner to grant channel:manage:redemptions.
+BOT_AUTH_URL = ("http://localhost:4343/oauth"
+                "?scopes=user:read:chat+user:write:chat+user:bot&force_verify=true")
+OWNER_AUTH_URL = ("http://localhost:4343/oauth"
+                  "?scopes=channel:bot+channel:manage:redemptions&force_verify=true")
+SAME_ACCOUNT_AUTH_URL = ("http://localhost:4343/oauth?scopes=user:read:chat+user:write:chat+user:bot"
+                         "+channel:bot+channel:manage:redemptions&force_verify=true")
+
+
+def auth_hint(config: AppConfig) -> str:
+    """Which links to open to authorize the chatbot."""
+    if config.match_request_cost <= 0:
+        return BOT_AUTH_URL
+    return (f"{SAME_ACCOUNT_AUTH_URL} if the bot is the channel account, otherwise "
+            f"{BOT_AUTH_URL} as the bot and {OWNER_AUTH_URL} as the channel owner")
+
+
+def find_bot(db: Database, name: str):
+    """Case-insensitive bot lookup.  Returns (bot, None) or (None, error message)."""
+    bot = db.get_bot_by_name(name)
+    if bot:
+        return bot, None
+
+    all_bots = db.get_all_bots(enabled_only=False)
+    name_lower = name.lower()
+    for b in all_bots:
+        if b.name.lower() == name_lower:
+            return b, None
+
+    matches = difflib.get_close_matches(name, [b.name for b in all_bots], n=3, cutoff=0.5)
+    if matches:
+        return None, f'Bot "{name}" not found. Did you mean: {", ".join(matches)}?'
+    return None, f'Bot "{name}" not found.'
 
 _VS_RE = re.compile(r"\s+vs\.?\s+", re.IGNORECASE)
 
@@ -143,22 +184,7 @@ class ChatCommands(commands.Component):
 
     def _find_bot(self, name: str):
         """Case-insensitive bot lookup with fuzzy fallback."""
-        bot = self.bot._db.get_bot_by_name(name)
-        if bot:
-            return bot, None
-
-        all_bots = self.bot._db.get_all_bots(enabled_only=False)
-        name_lower = name.lower()
-        for b in all_bots:
-            if b.name.lower() == name_lower:
-                return b, None
-
-        bot_names = [b.name for b in all_bots]
-        matches = difflib.get_close_matches(name, bot_names, n=3, cutoff=0.5)
-        if matches:
-            suggestions = ", ".join(matches)
-            return None, f'Bot "{name}" not found. Did you mean: {suggestions}?'
-        return None, f'Bot "{name}" not found.'
+        return find_bot(self.bot._db, name)
 
     def _resolve_mode(self, arg: str | None) -> str | None:
         if not arg:
@@ -870,6 +896,13 @@ class RLGymStreamBot(commands.Bot):
         self._watchdog_task: asyncio.Task | None = None
         # Set when the watchdog shuts the bot down because chat was lost.
         self.chat_lost = False
+        # "Request a match" channel-point reward (None = not offered)
+        self._reward = None
+        self._reward_paused: bool | None = None
+        # Redemptions handed to the main process: id → (viewer, time.monotonic() when queued)
+        self._requests: dict[str, tuple[str, float]] = {}
+        self._requests_recovered = False
+        self._request_task: asyncio.Task | None = None
 
         super().__init__(
             client_id=config.twitch_client_id,
@@ -896,10 +929,7 @@ class RLGymStreamBot(commands.Bot):
                 tokens = json.load(fp)
         except FileNotFoundError:
             tokens = {}
-            logger.info(
-                "No .tio.tokens.json found — authorize the bot at "
-                "http://localhost:4343/oauth?scopes=user:read:chat+user:write:chat+user:bot&force_verify=true"
-            )
+            logger.info("No .tio.tokens.json found — authorize at %s", auth_hint(self._config))
 
         # Subscribe to chat for each stored user (except the bot itself)
         for user_id in tokens:
@@ -931,7 +961,143 @@ class RLGymStreamBot(commands.Bot):
                 logger.warning("Failed to subscribe to own chat: %s", e)
 
         self._watchdog_task = asyncio.create_task(self._chat_watchdog())
+        await self._setup_match_requests(owner_id)
         logger.info("Twitch chatbot setup complete")
+
+    # ── Match requests (channel points) ──────────────────────
+
+    async def _setup_match_requests(self, owner_id: str) -> None:
+        """Create (or update) the "Request a match" reward and listen for it.
+
+        Only the app that created a reward can refund its redemptions, so the
+        bot creates it instead of using one made in the Twitch dashboard.
+        """
+        cost = self._config.match_request_cost
+        owner = self.create_partialuser(owner_id)
+        try:
+            rewards = await owner.fetch_custom_rewards(manageable=True)
+            reward = next((r for r in rewards if r.title == REWARD_TITLE), None)
+            if cost <= 0:
+                if reward is not None and reward.enabled:
+                    await reward.update(enabled=False)
+                    logger.info("Match requests off — disabled the \"%s\" reward", REWARD_TITLE)
+                return
+            if reward is None:
+                reward = await owner.create_custom_reward(REWARD_TITLE, cost, prompt=REWARD_PROMPT)
+                logger.info("Created the \"%s\" reward (%d points)", REWARD_TITLE, cost)
+            elif reward.cost != cost or reward.prompt != REWARD_PROMPT or not reward.enabled:
+                reward = await reward.update(cost=cost, prompt=REWARD_PROMPT, input_required=True,
+                                             enabled=True)
+            self._reward_paused = reward.paused
+            await self.subscribe_websocket(
+                eventsub.ChannelPointsRedeemAddSubscription(broadcaster_user_id=owner_id,
+                                                            reward_id=reward.id),
+                as_bot=False, token_for=owner_id,
+            )
+        except Exception as e:
+            if cost > 0:
+                logger.warning(
+                    "Match requests unavailable (%s). The channel must be Affiliate/Partner and the "
+                    "owner's token needs channel:manage:redemptions: delete .tio.tokens.json, restart "
+                    "and authorize %s (or %s if the bot is the channel account)",
+                    e, OWNER_AUTH_URL, SAME_ACCOUNT_AUTH_URL,
+                )
+            return
+        self._reward = reward
+        self._request_task = asyncio.create_task(self._match_request_loop())
+        logger.info("Match requests on (%d points)", cost)
+
+    async def _say(self, message: str) -> None:
+        owner_id = self._config.twitch_owner_id or self.bot_id
+        try:
+            await self.create_partialuser(owner_id).send_message(message, sender=self.bot_id)
+        except Exception:
+            logger.warning("Failed to send chat message", exc_info=True)
+
+    async def _set_redemption_status(self, redemption_id: str, status: str) -> None:
+        """FULFILLED, or CANCELED (refunds the points)."""
+        try:
+            await self._http.patch_custom_reward_redemption(
+                broadcaster_id=self._reward.broadcaster.id, token_for=self._reward.broadcaster.id,
+                reward_id=self._reward.id, id=redemption_id, status=status,
+            )
+        except Exception:
+            logger.warning("Failed to mark redemption %s %s", redemption_id, status, exc_info=True)
+
+    async def event_custom_redemption_add(self, payload) -> None:
+        if self._reward is None or payload.reward.id != self._reward.id:
+            return
+        user = payload.user.display_name or payload.user.name or "someone"
+        parsed = parse_match_request(
+            payload.user_input,
+            lambda name: find_bot(self._db, name),
+            [m.value for m in self._config.mode_rotation],
+            lambda word: MODE_ALIASES.get(word.lower()),
+        )
+        if isinstance(parsed, str):
+            await self._set_redemption_status(payload.id, "CANCELED")
+            await self._say(f"@{user} {parsed} Points refunded.")
+            return
+
+        mode, blue, orange = parsed
+        request = MatchRequest(redemption_id=payload.id, reward_id=self._reward.id, user=user,
+                               mode=mode, blue_ids=[b.id for b in blue],
+                               orange_ids=[b.id for b in orange])
+        if not await self._overlay.submit_match_request(request.to_dict()):
+            await self._set_redemption_status(payload.id, "CANCELED")
+            await self._say(f"@{user} A requested match is already coming up, so try again after "
+                            f"the next regular match. Points refunded.")
+            return
+        self._requests[payload.id] = (user, time.monotonic())
+        matchup = describe(mode, [b.name for b in blue], [b.name for b in orange])
+        await self._say(f"🎟️ @{user} requested {matchup} — it plays after this match (unrated).")
+
+    async def _match_request_loop(self) -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                await self._sync_match_requests()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Match request sync failed", exc_info=True)
+
+    async def _sync_match_requests(self) -> None:
+        """Follow the main process: fulfil requests when they start, refund
+        lost ones, and pause the reward while the slot is taken."""
+        proxy = self._overlay
+        with proxy._lock:
+            fetched_at = proxy.fetched_at
+            is_open = proxy.match_request_open
+            pending_id = proxy.pending_request_id
+            playing_id = proxy.match.request_id
+        if not fetched_at or time.monotonic() - fetched_at > 10:
+            return  # no fresh state from the main process
+
+        if not self._requests_recovered:
+            # Redemptions left over from before a restart: keep the one the
+            # main process still has, refund the rest.
+            self._requests_recovered = True
+            async for r in self._reward.fetch_redemptions(status="UNFULFILLED", first=50):
+                if r.id in (pending_id, playing_id):
+                    self._requests[r.id] = (r.user.name or "someone", 0.0)
+                else:
+                    await self._set_redemption_status(r.id, "CANCELED")
+                    logger.info("Refunded leftover match request %s", r.id)
+
+        for rid, (user, queued_at) in list(self._requests.items()):
+            if rid == playing_id:
+                del self._requests[rid]
+                await self._set_redemption_status(rid, "FULFILLED")
+            elif rid != pending_id and fetched_at > queued_at:
+                # The main process dropped it (restarted, or a bot became unavailable)
+                del self._requests[rid]
+                await self._set_redemption_status(rid, "CANCELED")
+                await self._say(f"@{user} Your requested match couldn't be played. Points refunded.")
+
+        if self._reward_paused != (not is_open):
+            self._reward = await self._reward.update(paused=not is_open)
+            self._reward_paused = not is_open
 
     def _has_chat_subscription(self) -> bool:
         return any(
@@ -972,9 +1138,9 @@ class RLGymStreamBot(commands.Bot):
                 return
 
     async def close(self, **options) -> None:
-        task = self._watchdog_task
-        if task is not None and task is not asyncio.current_task():
-            task.cancel()
+        for task in (self._watchdog_task, self._request_task):
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
         await super().close(**options)
 
     async def event_websocket_closed(self, payload) -> None:

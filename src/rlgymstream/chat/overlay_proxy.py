@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +42,11 @@ class OverlayStateProxy:
     session_matches: int = 0
     total_matches: int = 0
     head_to_head: dict[str, Any] = field(default_factory=dict)
+    # Match request slot in the main process
+    match_request_open: bool = False
+    pending_request_id: str = ""
+    # time.monotonic() when the request behind the current data was sent (0 = no data yet)
+    fetched_at: float = 0.0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     _base_url: str = ""
@@ -71,10 +77,12 @@ class OverlayStateProxy:
 
         while True:
             try:
+                sent_at = time.monotonic()
                 async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         self._apply(data)
+                        self.fetched_at = sent_at
                         consecutive_errors = 0
                     else:
                         consecutive_errors += 1
@@ -95,6 +103,18 @@ class OverlayStateProxy:
                     )
 
             await asyncio.sleep(_POLL_INTERVAL)
+
+    async def submit_match_request(self, request: dict) -> bool:
+        """Hand a viewer's match request to the main process.  True if queued."""
+        if self._session is None:
+            return False
+        try:
+            async with self._session.post(f"{self._base_url}/api/match_request", json=request,
+                                          timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                return resp.status == 200 and bool((await resp.json()).get("accepted"))
+        except Exception:
+            logger.warning("Failed to submit match request", exc_info=True)
+            return False
 
     def _apply(self, data: dict) -> None:
         """Parse the JSON blob from /api/state into our dataclass fields."""
@@ -117,7 +137,12 @@ class OverlayStateProxy:
                     int(k): v
                     for k, v in md.get("mmr_deltas", {}).items()
                 },
+                requested_by=md.get("requested_by", ""),
+                request_id=md.get("request_id", ""),
             )
+            mr = data.get("match_request", {})
+            self.match_request_open = mr.get("open", False)
+            self.pending_request_id = mr.get("pending_id", "")
 
             # Leaderboards
             self.leaderboards = {}

@@ -73,10 +73,8 @@ async def run_chatbot() -> None:
             import os
             need_auth = not os.path.exists(".tio.tokens.json")
             if need_auth:
-                logger.info(
-                    "Authorize at http://localhost:4343/oauth"
-                    "?scopes=user:read:chat+user:write:chat+user:bot&force_verify=true"
-                )
+                from rlgymstream.chat.chatbot import auth_hint
+                logger.info("Authorize at %s", auth_hint(config))
 
             await chatbot.start(with_adapter=need_auth)
             if chatbot.chat_lost:

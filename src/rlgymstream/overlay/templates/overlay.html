@@ -1160,7 +1160,7 @@ function renderPregame(m, state, el) {
                 <img class="pre-header-logo" src="/static/rlgym.png" alt="">
                 <div class="pre-mode">${escapeHtml(m.mode_display)}</div>
                 <div class="pre-map">${escapeHtml(m.map_name)}</div>
-                <div class="pre-match-num">Match #${m.match_number}</div>
+                <div class="pre-match-num">${matchLabel(m)}</div>
             </div>
             <div class="pre-teams">
                 <div class="pre-team blue">
@@ -1454,7 +1454,7 @@ function renderScoreboard(m, state, el) {
             <div class="fs-sb-header">
                 <img class="fs-sb-logo" src="/static/rlgym.png" alt="">
                 <div class="fs-sb-mode">${escapeHtml(m.mode_display || m.mode)}</div>
-                <div class="fs-sb-match-num">Match #${m.match_number}</div>
+                <div class="fs-sb-match-num">${matchLabel(m)}</div>
             </div>
 
             <div class="fs-sb-score-banner">

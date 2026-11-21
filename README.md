@@ -142,6 +142,7 @@ client_id = ""       # from Twitch Developer Console
 client_secret = ""   # from Twitch Developer Console
 # bot_id = ""        # optional — defaults to channel's user ID
 # owner_id = ""      # optional — defaults to channel's user ID
+# match_request_cost = 1000  # optional — "Request a match" channel-point reward (0 = off)
 ```
 
 **Setup steps:**
@@ -149,11 +150,25 @@ client_secret = ""   # from Twitch Developer Console
 2. Add `channel`, `client_id`, and `client_secret` to your config (or set as env vars). If the bot account is the same as the channel, you're done with config.
 3. Start the app, then authorize **once** in your browser:
    - **Bot account**: `http://localhost:4343/oauth?scopes=user:read:chat+user:write:chat+user:bot&force_verify=true`
-   - **Channel owner**: `http://localhost:4343/oauth?scopes=channel:bot&force_verify=true`
-   - If the bot IS the channel account, just do both URLs while logged in as that account.
+   - **Channel owner**: `http://localhost:4343/oauth?scopes=channel:bot+channel:manage:redemptions&force_verify=true`
+   - If the bot IS the channel account, use one URL with every scope instead (authorizing again replaces the account's token): `http://localhost:4343/oauth?scopes=user:read:chat+user:write:chat+user:bot+channel:bot+channel:manage:redemptions&force_verify=true`
 4. Tokens are saved to `.tio.tokens.json` and refreshed automatically — you only need to authorize once.
 
 The chatbot is disabled when `channel`, `client_id`, or `client_secret` are missing.
+
+**Match requests (channel points).** With `match_request_cost` set (Affiliate or
+Partner channels only), the bot creates a "Request a match" reward. Viewers type
+`Nexto vs Necto 2v2`, `A, B vs C, D` for solo queue, or uneven teams like
+`Ripple vs Nexto 1v2` (up to 3 a side; every bot must support the bigger team's
+size). Without a mode, the number of names per team decides it: `A vs B` is 1v1,
+`A, B vs C, D` is solo 2v2 and `A vs B, C` is 1v2. The match plays after the
+current one, shows "Requested by …" on the overlay, and is not recorded or rated.
+Only one request waits at a time and never two requested matches in a row: the
+reward is paused until the slot opens. Requests that can't be played are
+refunded. Twitch only lets the app that created a reward refund it, so let the
+bot create it rather than making one in the dashboard. The owner's token needs
+`channel:manage:redemptions` (see the URLs above); to add it to existing tokens,
+delete `.tio.tokens.json` and authorize again.
 
 When enabled, the chatbot runs as a **separate subprocess** (automatically launched
 and monitored by the main process). If it crashes, it restarts after 5 seconds.

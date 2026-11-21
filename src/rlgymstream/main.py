@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import signal
 import subprocess
 import sys
@@ -22,7 +23,8 @@ from rlgymstream.db.database import Database
 from rlgymstream.db.models import Match as MatchModel, MatchPlayerStats
 from rlgymstream.match.bot_discovery import BotTagError, discover_bots
 from rlgymstream.match.launcher import MatchLauncher
-from rlgymstream.matchmaking.matchmaker import MatchSetup, pick_match, pick_mode
+from rlgymstream.match_requests import MatchRequest, is_uneven, rating_mode, support_tag, team_sizes
+from rlgymstream.matchmaking.matchmaker import STANDARD_MAPS, MatchSetup, pick_match, pick_mode
 from rlgymstream.matchmaking.ratings import (
     configure_defaults, get_leaderboard, is_settled, predict_win_probability, update_ratings,
 )
@@ -176,18 +178,31 @@ async def run(config: AppConfig) -> None:
 
         while not stop_event.is_set():
 
-            # Pick mode
-            mode = pick_mode(config.mode_rotation)
+            # A viewer's request plays next (it is never followed by another)
+            with overlay_state._lock:
+                request = overlay_state.match_requests.take()
+            setup = _requested_setup(db, request, config.mode_rotation, last_map) if request else None
+            if request and setup is None:
+                logger.warning("Match request from %s can't be played (the chatbot refunds it)",
+                               request.user)
+                request = None
+                with overlay_state._lock:
+                    overlay_state.match_requests.last_was_requested = False
+            if setup is not None:
+                mode = setup.mode
+            else:
+                # Pick mode
+                mode = pick_mode(config.mode_rotation)
 
-            # Matchmake
-            setup = pick_match(db, mode, last_map=last_map,
-                               sigma_priority_chance=config.sigma_priority_chance,
-                               settled_botpack_weight=config.settled_botpack_weight,
-                               anchored_bot_ids=anchored_bot_ids.get(mode.value, set()),
-                               n_prior=config.matchmaker_n_prior,
-                               temperature=config.matchmaker_temperature,
-                               solo_temperature=config.solo_matchmaker_temperature,
-                               solo_candidates=config.solo_matchmaker_candidates)
+                # Matchmake
+                setup = pick_match(db, mode, last_map=last_map,
+                                   sigma_priority_chance=config.sigma_priority_chance,
+                                   settled_botpack_weight=config.settled_botpack_weight,
+                                   anchored_bot_ids=anchored_bot_ids.get(mode.value, set()),
+                                   n_prior=config.matchmaker_n_prior,
+                                   temperature=config.matchmaker_temperature,
+                                   solo_temperature=config.solo_matchmaker_temperature,
+                                   solo_candidates=config.solo_matchmaker_candidates)
             if setup is None:
                 logger.warning(
                     "Not enough bots for %s (need %d, have %d), skipping…",
@@ -201,7 +216,11 @@ async def run(config: AppConfig) -> None:
             match_counter = db.get_match_count() + 1
             last_map = setup.map_name
             logger.info("="*60)
-            logger.info("MATCH #%d – %s", match_counter, mode.display_name)
+            if request:
+                logger.info("REQUESTED MATCH (by %s, not recorded) – %s", request.user,
+                            request.mode if is_uneven(request.mode) else mode.display_name)
+            else:
+                logger.info("MATCH #%d – %s", match_counter, mode.display_name)
             logger.info(
                 "Blue: %s  vs  Orange: %s",
                 [b.name for b in setup.team_blue],
@@ -216,19 +235,29 @@ async def run(config: AppConfig) -> None:
 
             match_state = _build_match_state(setup, match_counter, "pregame", db,
                                              anchored_bot_ids=anchored_bot_ids.get(mode.value, set()))
+            # Uneven requests ("1v2") show ratings from the bigger team's mode,
+            # without a prediction or head-to-head
+            uneven = request is not None and is_uneven(request.mode)
+            if request:
+                match_state.match_number = 0
+                match_state.requested_by = request.user
+                match_state.request_id = request.redemption_id
+                if uneven:
+                    match_state.mode_display = request.mode
 
             # Compute win probabilities
             blue_ids = [b.id for b in setup.team_blue]
             orange_ids = [b.id for b in setup.team_orange]
-            win_probs = predict_win_probability(db, mode.value, blue_ids, orange_ids,
-                                                is_solo_queue=mode.is_solo_queue)
-            match_state.win_probabilities = [round(p, 3) for p in win_probs]
+            if not uneven:
+                win_probs = predict_win_probability(db, mode.value, blue_ids, orange_ids,
+                                                    is_solo_queue=mode.is_solo_queue)
+                match_state.win_probabilities = [round(p, 3) for p in win_probs]
 
             overlay_state.update_match(match_state)
 
             # Clear stale H2H, then set for standard modes
             overlay_state.update_head_to_head({})
-            if not mode.is_solo_queue:
+            if not mode.is_solo_queue and not uneven:
                 _update_h2h(db, setup, overlay_state, mode.value)
 
             # Capture pre-match MMRs for delta calculation
@@ -255,8 +284,9 @@ async def run(config: AppConfig) -> None:
                 # Only matches that played through to the end count —
                 # don't save, rate, or show a post-match screen.
                 logger.warning(
-                    "Match #%d did not complete (%d-%d) — discarding",
-                    match_counter, result.score_blue, result.score_orange,
+                    "%s did not complete (%d-%d) — discarding",
+                    "Requested match" if request else f"Match #{match_counter}",
+                    result.score_blue, result.score_orange,
                 )
                 overlay_state.set_post_match_stats(None)
                 overlay_state.update_match(OverlayMatchState(phase="idle"))
@@ -293,6 +323,14 @@ async def run(config: AppConfig) -> None:
                     overlay_state.set_post_match_stats(None)
             else:
                 overlay_state.set_post_match_stats(None)
+
+            # Requested matches are exhibitions: nothing is recorded or rated
+            if request:
+                await _show_postgame(match_state, result, {}, setup, overlay_state,
+                                     config, stop_event)
+                overlay_state.update_match(OverlayMatchState(phase="idle"))
+                await _sleep_or_stop(config.leaderboard_delay, stop_event)
+                continue
 
             # Persist match result
             match_record = MatchModel(
@@ -369,43 +407,8 @@ async def run(config: AppConfig) -> None:
                 post_mmr = _rating_to_mmr(r.mu)
                 mmr_deltas[b.id] = post_mmr - pre_mmrs.get(b.id, post_mmr)
 
-            # Update match state with postgame info (badges stay visible)
-            match_state.phase = "postgame"
-            match_state.score_blue = result.score_blue
-            match_state.score_orange = result.score_orange
-            match_state.winner = result.winner
-            match_state.mmr_deltas = mmr_deltas
-            overlay_state.update_match(match_state)
-
-            # Let the in-game celebration play out
-            await _sleep_or_stop(config.celebration_delay, stop_event)
-
-            # Transition to full-screen scoreboard overlay
-            # Embed stats directly in match state so they're guaranteed in sync
-            match_api_names = _stats_api_player_names(setup)
-            stats_snapshot = overlay_state.post_match_stats
-            if stats_snapshot and stats_snapshot.get("players"):
-                # Filter to only current match players
-                filtered_players = {
-                    name: data for name, data in stats_snapshot["players"].items()
-                    if name in match_api_names
-                }
-                if filtered_players:
-                    stats_snapshot = {**stats_snapshot, "players": filtered_players}
-                    match_state.post_match_stats = stats_snapshot
-                else:
-                    logger.warning(
-                        "post_match_stats players %s don't match match bots %s — dropping",
-                        set(stats_snapshot["players"].keys()), match_api_names,
-                    )
-                    match_state.post_match_stats = None
-            else:
-                match_state.post_match_stats = None
-            match_state.phase = "scoreboard"
-            overlay_state.update_match(match_state)
-
-            # Show the scoreboard for the remaining post-match time
-            await _sleep_or_stop(config.post_match_delay, stop_event)
+            await _show_postgame(match_state, result, mmr_deltas, setup, overlay_state,
+                                 config, stop_event)
 
             # Update overlay recent results
             overlay_state.add_recent_result({
@@ -448,6 +451,73 @@ async def run(config: AppConfig) -> None:
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
+
+
+async def _show_postgame(match_state, result, mmr_deltas, setup, overlay_state,
+                         config: AppConfig, stop_event: asyncio.Event) -> None:
+    """Celebration, then the full-screen scoreboard."""
+    # Update match state with postgame info (badges stay visible)
+    match_state.phase = "postgame"
+    match_state.score_blue = result.score_blue
+    match_state.score_orange = result.score_orange
+    match_state.winner = result.winner
+    match_state.mmr_deltas = mmr_deltas
+    overlay_state.update_match(match_state)
+
+    # Let the in-game celebration play out
+    await _sleep_or_stop(config.celebration_delay, stop_event)
+
+    # Transition to full-screen scoreboard overlay
+    # Embed stats directly in match state so they're guaranteed in sync
+    match_api_names = _stats_api_player_names(setup)
+    stats_snapshot = overlay_state.post_match_stats
+    if stats_snapshot and stats_snapshot.get("players"):
+        # Filter to only current match players
+        filtered_players = {
+            name: data for name, data in stats_snapshot["players"].items()
+            if name in match_api_names
+        }
+        if filtered_players:
+            stats_snapshot = {**stats_snapshot, "players": filtered_players}
+            match_state.post_match_stats = stats_snapshot
+        else:
+            logger.warning(
+                "post_match_stats players %s don't match match bots %s — dropping",
+                set(stats_snapshot["players"].keys()), match_api_names,
+            )
+            match_state.post_match_stats = None
+    else:
+        match_state.post_match_stats = None
+    match_state.phase = "scoreboard"
+    overlay_state.update_match(match_state)
+
+    # Show the scoreboard for the remaining post-match time
+    await _sleep_or_stop(config.post_match_delay, stop_event)
+
+
+def _requested_setup(db: Database, request: MatchRequest, modes: list[MatchMode],
+                     last_map: str | None) -> MatchSetup | None:
+    """The requested teams on a random map, or None if they can't play now.
+
+    An uneven match ("1v2") gets the mode whose ratings the overlay shows.
+    """
+    sizes = team_sizes(request.mode)
+    if sizes is None:
+        return None
+    mode = MatchMode(rating_mode(request.mode, request.blue_ids, request.orange_ids))
+    if not is_uneven(request.mode) and mode not in modes:
+        return None
+    teams = []
+    for ids, size in zip((request.blue_ids, request.orange_ids), sizes):
+        bots = [db.get_bot(i) for i in ids]
+        if len(bots) != size or not all(
+                b is not None and b.enabled and b.supports_mode(support_tag(request.mode))
+                for b in bots):
+            return None
+        teams.append(bots)
+    maps = [m for m in STANDARD_MAPS if m != last_map] or STANDARD_MAPS
+    return MatchSetup(mode=mode, team_blue=teams[0], team_orange=teams[1],
+                      map_name=random.choice(maps))
 
 
 def _stats_api_player_names(setup: MatchSetup) -> set[str]:

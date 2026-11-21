@@ -109,8 +109,9 @@ mode_rotation = ["1v1", "2v2", "3v3", "solo_2v2", "solo_3v3"]
 #    bot_id and owner_id are optional — if omitted, they default to the channel's user ID.
 # 3. Start the app, then authorize ONCE in your browser:
 #    - Log in as the bot account:  http://localhost:4343/oauth?scopes=user:read:chat+user:write:chat+user:bot&force_verify=true
-#    - Log in as channel owner:    http://localhost:4343/oauth?scopes=channel:bot&force_verify=true
-#    (If the bot IS the channel, just do both URLs while logged in as that account.)
+#    - Log in as channel owner:    http://localhost:4343/oauth?scopes=channel:bot+channel:manage:redemptions&force_verify=true
+#    (If the bot IS the channel, authorize once with every scope:
+#     http://localhost:4343/oauth?scopes=user:read:chat+user:write:chat+user:bot+channel:bot+channel:manage:redemptions&force_verify=true)
 # Tokens are saved to .tio.tokens.json and refreshed automatically.
 
 # [twitch]
@@ -119,6 +120,8 @@ mode_rotation = ["1v1", "2v2", "3v3", "solo_2v2", "solo_3v3"]
 # client_secret = ""         # from Twitch Developer Console
 # bot_id = ""                # optional: numeric user ID of bot account (defaults to channel)
 # owner_id = ""              # optional: numeric user ID of channel owner (defaults to channel)
+# match_request_cost = 1000  # optional: channel points for the "Request a match" reward (0 = off;
+#                            #   Affiliate/Partner only). Requested matches are not recorded or rated.
 
 # ── Psyonix Stats API ───────────────────────────────────────────────
 # The Stats API broadcasts live game data over a local websocket.

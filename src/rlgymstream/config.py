@@ -117,6 +117,7 @@ class AppConfig:
     twitch_client_secret: str = ""  # Twitch application client secret
     twitch_bot_id: str = ""       # Twitch user ID of the bot account
     twitch_owner_id: str = ""     # Twitch user ID of the channel owner
+    match_request_cost: int = 0   # channel points for "Request a match" (0 = no reward)
     stats_api_port: int = 49123           # Psyonix Stats API websocket port
     stats_api_rate: int = 120              # recommended PacketSendRate in DefaultStatsAPI.ini (max 120)
 
@@ -279,6 +280,7 @@ class AppConfig:
                 cfg.twitch_client_secret = twitch.get("client_secret", "")
                 cfg.twitch_bot_id = twitch.get("bot_id", "")
                 cfg.twitch_owner_id = twitch.get("owner_id", "")
+                cfg.match_request_cost = int(twitch.get("match_request_cost", 0))
         else:
             # Fallback: use a local bots/ directory
             cfg.mode_rotation = list(MatchMode)

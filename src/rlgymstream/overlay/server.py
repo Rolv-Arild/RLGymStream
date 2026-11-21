@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sse_starlette.sse import EventSourceResponse
 
+from rlgymstream.match_requests import MatchRequest
 from rlgymstream.overlay.state import OverlayState
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,20 @@ def create_overlay_app(state: OverlayState) -> FastAPI:
     @app.get("/api/state")
     async def api_state():
         return json.loads(state.to_json())
+
+    @app.post("/api/match_request")
+    async def match_request(request: Request):
+        """Queue a viewer's match (from the chatbot) if the slot is open."""
+        try:
+            req = MatchRequest.from_dict(await request.json())
+        except (ValueError, KeyError, TypeError):
+            return {"accepted": False}
+        with state._lock:
+            accepted = state.match_requests.submit(req)
+        if accepted:
+            logger.info("Match request from %s queued: %s %s vs %s",
+                        req.user, req.mode, req.blue_ids, req.orange_ids)
+        return {"accepted": accepted}
 
     @app.get("/api/logo/{bot_id}")
     async def bot_logo(bot_id: int):
