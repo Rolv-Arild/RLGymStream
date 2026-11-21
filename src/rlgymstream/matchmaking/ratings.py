@@ -201,7 +201,7 @@ def get_leaderboard(db: Database, mode: str) -> list[dict]:
             "mu": round(r.mu, 1),
             "sigma": round(r.sigma, 1),
         })
-    result.sort(key=lambda x: x["mu"], reverse=True)
+    result.sort(key=lambda x: x["rating"].mu, reverse=True)
     return result
 
 

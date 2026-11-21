@@ -531,7 +531,7 @@ def _refresh_leaderboards(
                 rank=i + 1,
                 bot_name=entry["bot"].name,
                 author=entry["bot"].author,
-                mmr=_rating_to_mmr(entry["mu"]),
+                mmr=_rating_to_mmr(entry["rating"].mu),  # unrounded, same as !mmr and the cards
                 mu=entry["mu"],
                 sigma=entry["sigma"],
                 matches_played=entry["rating"].matches_played,
