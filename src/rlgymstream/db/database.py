@@ -250,7 +250,11 @@ class Database:
             return [_row_to_match(r) for r in rows]
 
     def get_bot_record(self, bot_id: int, mode: str) -> tuple[int, int, int]:
-        """Return (wins, losses, draws) for a bot in a mode."""
+        """Return (wins, losses, draws) for a bot in a mode.
+
+        A solo-queue match with the bot on both teams is neither a win nor a
+        loss for it (it can't lose), so it is left out.
+        """
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT team_blue_ids, team_orange_ids, winner FROM matches WHERE mode=?",
@@ -263,7 +267,7 @@ class Database:
             orange_ids = row["team_orange_ids"].split(",")
             in_blue = bid in blue_ids
             in_orange = bid in orange_ids
-            if not (in_blue or in_orange):
+            if in_blue == in_orange:  # not in this match, or on both teams
                 continue
             winner = row["winner"]
             if winner == "draw":
@@ -306,7 +310,8 @@ class Database:
         Built in a single pass through the match history.
         Keys are ``(min_id, max_id)``.
         Values are ``(wins_for_min_id, wins_for_max_id)``.
-        Draws are ignored.
+        Draws are ignored, as are matches where the two bots were also
+        teammates (a solo-queue bot on both teams).
         """
         with self._conn() as conn:
             rows = conn.execute(
@@ -323,8 +328,8 @@ class Database:
             orange_ids = {int(x) for x in row["team_orange_ids"].split(",")}
             for blue_id in blue_ids:
                 for orange_id in orange_ids:
-                    if blue_id == orange_id:
-                        continue
+                    if blue_id in orange_ids or orange_id in blue_ids:
+                        continue  # on the same team as well (or the same bot)
                     key = (min(blue_id, orange_id), max(blue_id, orange_id))
                     if key not in h2h:
                         h2h[key] = [0, 0]

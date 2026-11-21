@@ -17,6 +17,20 @@ def test_bot_record_matches_ids_exactly(db, make_bots, add_match):
     assert db.get_bot_record(b1.id, "2v2") == (0, 0, 0)
 
 
+def test_bot_record_skips_matches_on_both_teams(db, make_bots, add_match):
+    a, b, c = make_bots("A", "B", "C")
+    add_match("solo_2v2", [a, b], [a, c], "blue")    # A on both teams: no result for A
+    add_match("solo_2v2", [a, b], [c, c], "orange")  # A loses
+    assert db.get_bot_record(a.id, "solo_2v2") == (0, 1, 0)
+    assert db.get_bot_record(b.id, "solo_2v2") == (1, 1, 0)
+
+
+def test_pairwise_h2h_skips_teammates(db, make_bots, add_match):
+    a, b, c = make_bots("A", "B", "C")
+    add_match("solo_2v2", [a, b], [a, c], "blue")    # A is also C's teammate
+    assert db.get_pairwise_h2h("solo_2v2") == {(b.id, c.id): (1, 0)}
+
+
 def test_head_to_head_only_counts_opposing_teams(db, make_bots, add_match):
     a, b, c = make_bots("A", "B", "C")
     add_match("solo_2v2", [a, c], [b, c], "blue", score=(3, 1))
