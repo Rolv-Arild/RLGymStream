@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from rlgymstream.chat.chatbot import split_vs
+from datetime import datetime, timezone
+
+from rlgymstream.chat.chatbot import split_vs, team_label, time_ago
 from rlgymstream.config import MatchMode
 from rlgymstream.db.models import Bot
 from rlgymstream.main import _stats_api_name_to_bot_id, _stats_api_player_names
@@ -23,6 +25,28 @@ from rlgymstream.stats_api.client import StatsApiClient
 ])
 def test_split_vs(text, expected):
     assert split_vs(text) == expected
+
+
+@pytest.mark.parametrize("names, mode, expected", [
+    (["A", "A", "A"], "3v3", "A"),
+    (["A", "B", "B"], "solo_3v3", "A, B, B"),
+    (["A", "A"], "solo_2v2", "A, A"),
+])
+def test_team_label(names, mode, expected):
+    assert team_label(names, mode) == expected
+
+
+@pytest.mark.parametrize("timestamp, expected", [
+    ("2026-11-21T11:59:30+00:00", "just now"),
+    ("2026-11-21T11:47:00+00:00", "13m ago"),
+    ("2026-11-21T07:00:00+00:00", "5h ago"),
+    ("2026-11-19T13:00:00+00:00", "47h ago"),
+    ("2026-11-18T12:00:00+00:00", "3d ago"),
+    ("2026-11-21T11:47:00", "13m ago"),       # naive timestamps are UTC
+    ("garbage", "?"),
+])
+def test_time_ago(timestamp, expected):
+    assert time_ago(timestamp, now=datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)) == expected
 
 
 def test_stats_api_names_number_duplicates_across_teams():

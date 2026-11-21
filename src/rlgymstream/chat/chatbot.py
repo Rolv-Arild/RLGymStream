@@ -4,32 +4,26 @@ Uses twitchio v3 with EventSub websockets for chat.
 
 Commands:
     !help                          — list available commands
-    !mmr <bot>                     — show a bot's MMR across all modes
+    !mmr <bot>                     — a bot's MMR and leaderboard rank per mode ("settling" until σ hits the floor)
     !rating <bot> [mode]           — show raw mu and sigma values
-    !pos <bot> [mode]              — show a bot's rank position (alias: !position)
-    !lb <mode>                     — show top 5 leaderboard for a mode
-    !best [mode]                   — show the #1 bot per mode (or one mode)
-    !match                         — show current/last match info
-    !h2h <botA> vs <botB> [mode|overall|standard|solo] — head-to-head record
+    !lb [mode]                     — top 5 for a mode, or the #1 bot of every mode
+    !match                         — current match: teams, score, map
+    !h2h <botA> vs <botB> [mode|overall|standard|solo] — head-to-head wins and goals
     !h2h current [mode]            — head-to-head for the current match
-    !goals <botA> vs <botB> [mode|overall|standard|solo] — head-to-head goal totals + duration
     !bot <name> [mode]             — bot info (author, description, win/loss)
-    !info                          — total matches, number of bots, etc.
+    !info                          — matches, bots, mode rotation, uptime
     !stats [top|bottom|bot] <stat|bot> <mode> — stat leaders or per-bot averages
     !winrate <bot> [mode]          — win rate per mode or for a specific mode
     !streak <bot> [mode]           — current win/loss streak
-    !last [N] [mode] [bot]         — last 1-3 match results, filtered by mode and/or bot
+    !last [N] [mode] [bot]         — last 1-5 match results (with how long ago), filtered by mode and/or bot
     !predict <team1> vs <team2> <mode> — predict any matchup (comma-separated teams)
     !predict <MMR> vs <MMR>        — predict from raw MMR values
     !predict current               — win probability for current match
-    !map                           — current map name
-    !modes                         — active mode rotation
-    !uptime                        — how long the bot has been running
 
 All commands support "help" as an argument (e.g. !h2h help) to show usage.
 Mode shortcuts: 1v1, 2v2, 3v3, 1s, 2s, 3s, solo2v2, solo3v3, etc.
 
-Commands that show a single mode's data (!lb, !stats, !predict) require the
+Commands that rank or predict within one mode (!stats, !predict) require the
 mode to be given explicitly — modes are never mixed or silently defaulted.
 """
 
@@ -40,11 +34,14 @@ import difflib
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import twitchio  # noqa: F401 — needed at runtime for eventsub
 from twitchio import authentication, eventsub
 from twitchio.ext import commands
+
+from rlgymstream.matchmaking.ratings import is_settled
 
 if TYPE_CHECKING:
     from rlgymstream.config import AppConfig
@@ -83,6 +80,40 @@ MODES_HINT = "1v1, 2v2, 3v3, solo2v2, solo3v3"
 _VS_RE = re.compile(r"\s+vs\.?\s+", re.IGNORECASE)
 
 
+def team_label(names, mode: str) -> str:
+    """Comma-separated team names.  Standard modes copy one bot into every
+    slot, so it is shown once; solo-queue teams list every slot."""
+    names = list(names)
+    return ", ".join(names if mode.startswith("solo_") else dict.fromkeys(names))
+
+
+def time_ago(timestamp: str, now: datetime | None = None) -> str:
+    """Compact age of an ISO timestamp: "just now", "12m ago", "5h ago", "3d ago"."""
+    try:
+        then = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return "?"
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    seconds = ((now or datetime.now(timezone.utc)) - then).total_seconds()
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m ago"
+    if seconds < 48 * 3600:
+        return f"{int(seconds // 3600)}h ago"
+    return f"{int(seconds // 86400)}d ago"
+
+
+def _goals(h2h: dict) -> str:
+    """Goal totals of a head-to-head, from bot A's side: "(⚽40-31)"."""
+    return f"(⚽{h2h['goals_a']}-{h2h['goals_b']})"
+
+
+# Twitch rejects chat messages longer than this.
+TWITCH_MESSAGE_LIMIT = 500
+
+
 def split_vs(text: str) -> tuple[str, str] | None:
     """Split "A vs B" (any capitalisation, optional "vs.") into (A, B).
 
@@ -104,6 +135,11 @@ class ChatCommands(commands.Component):
         self.bot: RLGymStreamBot = bot
 
     # ── Helpers ──────────────────────────────────────────────
+
+    def _is_anchored(self, bot_name: str, mode: str) -> bool:
+        """True if the config pins this bot's rating in *mode*."""
+        return any(a.bot_name == bot_name and (not a.modes or mode in a.modes)
+                   for a in self.bot._config.anchored_ratings)
 
     def _find_bot(self, name: str):
         """Case-insensitive bot lookup with fuzzy fallback."""
@@ -149,9 +185,8 @@ class ChatCommands(commands.Component):
     @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
     async def cmd_help(self, ctx: commands.Context) -> None:
         await ctx.send(
-            "📋 !mmr · !rating · !pos · !lb · !best · !match · !h2h · !goals "
-            "· !bot · !info · !winrate · !streak · !last · !predict · !map · !modes · !uptime "
-            "· !stats"
+            "📋 !mmr · !rating · !lb · !match · !h2h · !bot · !winrate · !streak · !last "
+            "· !predict · !stats · !info"
         )
 
     @commands.command(name="mmr")
@@ -166,11 +201,18 @@ class ChatCommands(commands.Component):
             return
         assert bot.id is not None
 
+        with self.bot._overlay._lock:
+            boards = {m: list(self.bot._overlay.leaderboards.get(m, [])) for m in ALL_MODES}
+
         parts = []
         for mode in ALL_MODES:
             r = self.bot._db.get_rating(bot.id, mode)
             if r.matches_played > 0:
-                parts.append(f"{MODE_DISPLAY[mode]}: {_mmr(r.mu)}")
+                notes = [f"#{i + 1}" for i, e in enumerate(boards[mode]) if e.bot_name == bot.name][:1]
+                if not (self._is_anchored(bot.name, mode) or is_settled(r.sigma)):
+                    notes.append("settling")
+                suffix = f" ({', '.join(notes)})" if notes else ""
+                parts.append(f"{MODE_DISPLAY[mode]}: {_mmr(r.mu)}{suffix}")
         if parts:
             await ctx.send(f"📊 {bot.name} — {' | '.join(parts)}")
         else:
@@ -205,8 +247,18 @@ class ChatCommands(commands.Component):
     @commands.command(name="lb", aliases=["leaderboard"])
     @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
     async def cmd_lb(self, ctx: commands.Context, mode_arg: str = "") -> None:
-        if not mode_arg or self._is_help(mode_arg):
-            await ctx.send(f"Usage: !lb <mode> — modes: {MODES_HINT}")
+        """!lb <mode> — top 5 in a mode; !lb — the #1 bot of every mode."""
+        if self._is_help(mode_arg):
+            await ctx.send(f"Usage: !lb [mode] — top 5 for a mode, or #1 of every mode. Modes: {MODES_HINT}")
+            return
+        if not mode_arg:
+            with self.bot._overlay._lock:
+                tops = [(m, self.bot._overlay.leaderboards[m][0]) for m in ALL_MODES
+                        if self.bot._overlay.leaderboards.get(m)]
+            if not tops:
+                await ctx.send("No leaderboard data yet.")
+                return
+            await ctx.send("👑 #1 — " + " | ".join(f"{MODE_DISPLAY[m]}: {e.bot_name} ({e.mmr})" for m, e in tops))
             return
         mode = self._resolve_mode(mode_arg)
         if mode is None:
@@ -234,17 +286,17 @@ class ChatCommands(commands.Component):
             await ctx.send("No match in progress right now.")
             return
 
-        blue = ", ".join(dict.fromkeys(b.name for b in m.team_blue))
-        orange = ", ".join(dict.fromkeys(b.name for b in m.team_orange))
+        blue = team_label((b.name for b in m.team_blue), m.mode)
+        orange = team_label((b.name for b in m.team_orange), m.mode)
         mode_label = m.mode_display or m.mode
 
-        if m.phase in ("live", "postgame"):
-            await ctx.send(
-                f"🎮 [{mode_label}] {blue} {m.score_blue}-{m.score_orange} {orange} "
-                f"({m.phase}) on {m.map_name}"
-            )
-        else:
-            await ctx.send(f"🎮 [{mode_label}] {blue} vs {orange} ({m.phase}) on {m.map_name}")
+        if m.phase == "pregame":
+            await ctx.send(f"🎮 [{mode_label}] {blue} vs {orange} — starting soon · {m.map_name}")
+            return
+        state = "final" if m.phase in ("postgame", "scoreboard") else "live"
+        await ctx.send(
+            f"🎮 [{mode_label}] {blue} {m.score_blue}-{m.score_orange} {orange} — {state} · {m.map_name}"
+        )
 
     @commands.command(name="h2h", aliases=["headtohead"])
     @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
@@ -320,10 +372,8 @@ class ChatCommands(commands.Component):
             if h2h["total"] == 0:
                 await ctx.send(f"{bot_a.name} and {bot_b.name} have never played each other in {MODE_DISPLAY[mode]}.")
                 return
-            await ctx.send(
-                f"⚔️ {bot_a.name} vs {bot_b.name} in {MODE_DISPLAY[mode]}: "
-                f"{h2h['wins_a']}W-{h2h['wins_b']}L ({h2h['total']} games)"
-            )
+            await ctx.send(f"⚔️ {MODE_DISPLAY[mode]}: {bot_a.name} {h2h['wins_a']}-{h2h['wins_b']} {bot_b.name} "
+                           f"{_goals(h2h)}")
             return
 
         # "overall" → single aggregated query
@@ -332,10 +382,8 @@ class ChatCommands(commands.Component):
             if h2h["total"] == 0:
                 await ctx.send(f"{bot_a.name} and {bot_b.name} have never played each other.")
                 return
-            await ctx.send(
-                f"⚔️ {bot_a.name} vs {bot_b.name} overall: "
-                f"{h2h['wins_a']}W-{h2h['wins_b']}L ({h2h['total']} games)"
-            )
+            await ctx.send(f"⚔️ Overall: {bot_a.name} {h2h['wins_a']}-{h2h['wins_b']} {bot_b.name} "
+                           f"{_goals(h2h)}")
             return
 
         # Per-mode breakdown (default, or "standard"/"solo" group)
@@ -345,9 +393,7 @@ class ChatCommands(commands.Component):
             h2h = self.bot._db.get_head_to_head(bot_a.id, bot_b.id, mode=m)
             if h2h["total"] == 0:
                 continue
-            parts.append(
-                f"{MODE_DISPLAY[m]}: {h2h['wins_a']}W-{h2h['wins_b']}L ({h2h['total']})"
-            )
+            parts.append(f"{MODE_DISPLAY[m]}: {h2h['wins_a']}W-{h2h['wins_b']}L {_goals(h2h)}")
 
         if parts:
             await ctx.send(f"⚔️ {bot_a.name} vs {bot_b.name} — {' | '.join(parts)}")
@@ -370,7 +416,6 @@ class ChatCommands(commands.Component):
         assert bot.id is not None
 
         author = bot.author or "Unknown"
-        desc = bot.description[:120] + "…" if len(bot.description) > 120 else bot.description
 
         modes_to_check = [mode] if mode else ALL_MODES
         total_w, total_l = 0, 0
@@ -379,24 +424,33 @@ class ChatCommands(commands.Component):
             total_w += w
             total_l += l
 
-        parts = [f"🤖 {bot.name} by {author}"]
-        if desc:
-            parts.append(desc)
         mode_label = f" ({MODE_DISPLAY[mode]})" if mode else ""
-        parts.append(f"Record{mode_label}: {total_w}W-{total_l}L")
+        head = f"🤖 {bot.name} by {author}"
+        tail = [f"Record{mode_label}: {total_w}W-{total_l}L"]
         if bot.language:
-            parts.append(f"Lang: {bot.language}")
+            tail.append(f"Lang: {bot.language}")
 
-        await ctx.send(" | ".join(parts))
+        # The description gets whatever room the chat message has left.
+        desc = " ".join(bot.description.split())
+        room = TWITCH_MESSAGE_LIMIT - len(" | ".join([head, *tail])) - len(" | ")
+        if len(desc) > room:
+            desc = desc[:max(room - 1, 0)].rstrip() + "…"
+        await ctx.send(" | ".join([head, desc, *tail] if desc else [head, *tail]))
 
     @commands.command(name="info")
     @commands.cooldown(rate=1, per=10, key=commands.BucketType.channel)
     async def cmd_info(self, ctx: commands.Context) -> None:
+        """!info — matches, bots, mode rotation and how long the chat bot has run."""
         total_matches = self.bot._db.get_match_count()
         all_bots = self.bot._db.get_all_bots(enabled_only=True)
+        modes = ", ".join(m.display_name for m in self.bot._config.mode_rotation)
+        with self.bot._overlay._lock:
+            session_matches = self.bot._overlay.session_matches
+        hours, rem = divmod(int(time.monotonic() - self.bot._start_time), 3600)
+        uptime = f"{hours}h {rem // 60}m" if hours else f"{rem // 60}m"
         await ctx.send(
-            f"📈 {total_matches} matches played with {len(all_bots)} active bots "
-            f"across {len(self.bot._config.mode_rotation)} modes"
+            f"📈 {total_matches:,} matches · {len(all_bots)} bots · modes: {modes} "
+            f"· up {uptime} ({session_matches} this session)"
         )
 
     @commands.command(name="winrate", aliases=["wr"])
@@ -429,62 +483,6 @@ class ChatCommands(commands.Component):
         else:
             await ctx.send(f"{bot.name} has no games played yet.")
 
-    @commands.command(name="pos", aliases=["position"])
-    @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
-    async def cmd_rank(self, ctx: commands.Context, *, args: str = "") -> None:
-        """!pos <bot> [mode] — show a bot's rank position."""
-        if not args or self._is_help(args):
-            await ctx.send("Usage: !pos <bot name> [mode] — show leaderboard position")
-            return
-
-        name, mode = self._split_name_and_mode(args)
-        bot, err = self._find_bot(name)
-        if not bot:
-            await ctx.send(err)
-            return
-        assert bot.id is not None
-
-        modes_to_check = [mode] if mode else ALL_MODES
-        parts = []
-        for m in modes_to_check:
-            with self.bot._overlay._lock:
-                entries = self.bot._overlay.leaderboards.get(m, [])
-            for i, e in enumerate(entries):
-                if e.bot_name == bot.name:
-                    parts.append(f"{MODE_DISPLAY[m]}: #{i + 1}/{len(entries)} ({e.mmr} MMR)")
-                    break
-
-        if parts:
-            await ctx.send(f"🏅 {bot.name} — {' | '.join(parts)}")
-        else:
-            await ctx.send(f"{bot.name} is not ranked in any mode yet.")
-
-    @commands.command(name="best")
-    @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
-    async def cmd_top(self, ctx: commands.Context, mode_arg: str = "") -> None:
-        """!best [mode] — show the #1 bot per mode, or for a specific mode."""
-        if mode_arg:
-            mode = self._resolve_mode(mode_arg)
-            if mode is None:
-                await ctx.send(f'Unknown mode "{mode_arg}". Try: 1v1, 2v2, 3v3, solo2v2, solo3v3')
-                return
-            modes_to_show = [mode]
-        else:
-            modes_to_show = ALL_MODES
-
-        parts = []
-        with self.bot._overlay._lock:
-            for m in modes_to_show:
-                entries = self.bot._overlay.leaderboards.get(m, [])
-                if entries:
-                    e = entries[0]
-                    parts.append(f"{MODE_DISPLAY[m]}: {e.bot_name} ({e.mmr})")
-
-        if parts:
-            await ctx.send(f"👑 #1 — {' | '.join(parts)}")
-        else:
-            await ctx.send("No leaderboard data yet.")
-
     @commands.command(name="streak")
     @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
     async def cmd_streak(self, ctx: commands.Context, *, args: str = "") -> None:
@@ -510,7 +508,7 @@ class ChatCommands(commands.Component):
             orange_ids = m.team_orange_ids.split(",")
             in_blue = bid in blue_ids
             in_orange = bid in orange_ids
-            if not (in_blue or in_orange):
+            if in_blue == in_orange:  # not in this match, or on both teams (can't lose)
                 continue
             if m.winner == "draw":
                 break
@@ -535,9 +533,9 @@ class ChatCommands(commands.Component):
     @commands.command(name="last")
     @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
     async def cmd_last(self, ctx: commands.Context, *, args: str = "1") -> None:
-        """!last [N] [mode] [bot] — show the last 1-3 match results, optionally filtered by mode and/or bot."""
+        """!last [N] [mode] [bot] — show the last 1-5 match results, optionally filtered by mode and/or bot."""
         if self._is_help(args):
-            await ctx.send("Usage: !last [N] [mode] [bot] — show last 1-3 matches")
+            await ctx.send("Usage: !last [N] [mode] [bot] — show last 1-5 matches")
             return
         # Parse optional count, mode, and bot name from args
         tokens = args.strip().split()
@@ -550,7 +548,7 @@ class ChatCommands(commands.Component):
                 mode = maybe_mode
             else:
                 try:
-                    n = max(1, min(3, int(tok)))
+                    n = max(1, min(5, int(tok)))
                 except ValueError:
                     bot_name_parts.append(tok)
 
@@ -585,117 +583,23 @@ class ChatCommands(commands.Component):
             return
 
         bots = {b.id: b.name for b in self.bot._db.get_all_bots(enabled_only=False)}
-        lines = []
-        for m in matches:
-            blue_names = ", ".join(dict.fromkeys(
-                bots.get(int(i), f"#{i}") for i in m.team_blue_ids.split(",")
-            ))
-            orange_names = ", ".join(dict.fromkeys(
-                bots.get(int(i), f"#{i}") for i in m.team_orange_ids.split(",")
-            ))
-            from rlgymstream.matchmaking.matchmaker import format_map_name
-            map_display = format_map_name(m.map_name)
-            lines.append(f"{blue_names} {m.score_blue}-{m.score_orange} {orange_names} ({m.mode}, {map_display})")
-
-        await ctx.send(" | ".join(lines))
-
-    @commands.command(name="goals")
-    @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
-    async def cmd_goals(self, ctx: commands.Context, *, args: str = "") -> None:
-        """!goals <botA> vs <botB> [mode|overall|standard|solo] — head-to-head goal totals + total duration."""
-        if not args or self._is_help(args):
-            await ctx.send("Usage: !goals <botA> vs <botB> [mode|overall|standard|solo]")
-            return
-
-        _MODE_GROUPS: dict[str, list[str] | None] = {
-            "overall": None,
-            "all": None,
-            "standard": ["1v1", "2v2", "3v3"],
-            "solo": ["solo_2v2", "solo_3v3"],
-        }
-
-        rest, mode = self._split_name_and_mode(args)
-
-        # Detect mode-group keywords at the end
-        mode_group: list[str] | None | str = "PER_MODE"
-        if mode is None:
-            rest_tokens = rest.rsplit(" ", 1)
-            if len(rest_tokens) == 2 and rest_tokens[1].lower() in _MODE_GROUPS:
-                keyword = rest_tokens[1].lower()
-                rest = rest_tokens[0].strip()
-                mode_group = _MODE_GROUPS[keyword]
-
-        # Parse bot names
-        if (vs := split_vs(rest)) is not None:
-            name_a, name_b = vs
-        elif " " in rest.strip():
-            tokens = rest.strip().rsplit(" ", 1)
-            name_a, name_b = tokens[0].strip(), tokens[1].strip()
-        else:
-            await ctx.send("Usage: !goals <botA> vs <botB> [mode|overall|standard|solo]")
-            return
-
-        bot_a, err_a = self._find_bot(name_a)
-        if not bot_a:
-            await ctx.send(err_a)
-            return
-        bot_b, err_b = self._find_bot(name_b)
-        if not bot_b:
-            await ctx.send(err_b)
-            return
-        assert bot_a.id is not None and bot_b.id is not None
-
-        def _fmt_duration(seconds: float) -> str:
-            h, rem = divmod(int(seconds), 3600)
-            m, s = divmod(rem, 60)
-            if h > 0:
-                return f"{h}h{m}m"
-            return f"{m}m{s}s"
-
-        def _goals_line(h2h: dict, label: str) -> str | None:
-            if h2h["total"] == 0:
-                return None
-            avg_a = h2h["goals_a"] / h2h["total"]
-            avg_b = h2h["goals_b"] / h2h["total"]
-            dur = _fmt_duration(h2h["total_duration"])
-            return (
-                f"{label}: {h2h['goals_a']}-{h2h['goals_b']} goals "
-                f"({avg_a:.1f}-{avg_b:.1f}/game, {dur} total)"
+        # With a mode filter the mode is said once up front, not per match.
+        msg = f"{MODE_DISPLAY[mode]}: " if mode else ""
+        for k, m in enumerate(matches):
+            blue_names = team_label(
+                (bots.get(int(i), f"#{i}") for i in m.team_blue_ids.split(",")), m.mode
             )
+            orange_names = team_label(
+                (bots.get(int(i), f"#{i}") for i in m.team_orange_ids.split(",")), m.mode
+            )
+            when = time_ago(m.timestamp) if mode else f"{MODE_DISPLAY.get(m.mode, m.mode)}, {time_ago(m.timestamp)}"
+            entry = f"{blue_names} {m.score_blue}-{m.score_orange} {orange_names} ({when})"
+            candidate = f"{msg} | {entry}" if k else msg + entry
+            if k and len(candidate) > TWITCH_MESSAGE_LIMIT:
+                break  # drop older matches rather than overflow the message
+            msg = candidate
 
-        # Specific mode
-        if mode:
-            h2h = self.bot._db.get_head_to_head(bot_a.id, bot_b.id, mode=mode)
-            line = _goals_line(h2h, MODE_DISPLAY[mode])
-            if not line:
-                await ctx.send(f"{bot_a.name} and {bot_b.name} have never played in {MODE_DISPLAY[mode]}.")
-                return
-            await ctx.send(f"⚽ {bot_a.name} vs {bot_b.name} — {line}")
-            return
-
-        # Overall
-        if mode_group is None:
-            h2h = self.bot._db.get_head_to_head(bot_a.id, bot_b.id, mode=None)
-            line = _goals_line(h2h, "Overall")
-            if not line:
-                await ctx.send(f"{bot_a.name} and {bot_b.name} have never played each other.")
-                return
-            await ctx.send(f"⚽ {bot_a.name} vs {bot_b.name} — {line}")
-            return
-
-        # Per-mode breakdown
-        modes_to_check = mode_group if isinstance(mode_group, list) else ALL_MODES
-        parts_out = []
-        for m in modes_to_check:
-            h2h = self.bot._db.get_head_to_head(bot_a.id, bot_b.id, mode=m)
-            line = _goals_line(h2h, MODE_DISPLAY[m])
-            if line:
-                parts_out.append(line)
-
-        if parts_out:
-            await ctx.send(f"⚽ {bot_a.name} vs {bot_b.name} — {' | '.join(parts_out)}")
-        else:
-            await ctx.send(f"{bot_a.name} and {bot_b.name} have never played each other.")
+        await ctx.send(msg)
 
     @commands.command(name="predict")
     @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
@@ -726,8 +630,8 @@ class ChatCommands(commands.Component):
                 await ctx.send("Win probabilities not available for this match.")
                 return
 
-            blue = ", ".join(dict.fromkeys(b.name for b in m.team_blue))
-            orange = ", ".join(dict.fromkeys(b.name for b in m.team_orange))
+            blue = team_label((b.name for b in m.team_blue), m.mode)
+            orange = team_label((b.name for b in m.team_orange), m.mode)
             p_blue = round(probs[0] * 100)
             p_orange = round(probs[1] * 100)
             await ctx.send(f"🔮 {blue} {p_blue}% — {p_orange}% {orange}")
@@ -818,47 +722,6 @@ class ChatCommands(commands.Component):
         p_right = round(probs[1] * 100)
         mode_label = MODE_DISPLAY.get(mode, mode)
         await ctx.send(f"🔮 [{mode_label}] {left_label} {p_left}% — {p_right}% {right_label}")
-
-    @commands.command(name="map")
-    @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
-    async def cmd_map(self, ctx: commands.Context) -> None:
-        """!map — current map name."""
-        with self.bot._overlay._lock:
-            m = self.bot._overlay.match
-
-        if m.phase == "idle" or not m.map_name:
-            await ctx.send("No match in progress right now.")
-            return
-
-        await ctx.send(f"🗺️ {m.map_name}")
-
-    @commands.command(name="modes")
-    @commands.cooldown(rate=1, per=10, key=commands.BucketType.channel)
-    async def cmd_modes(self, ctx: commands.Context) -> None:
-        """!modes — active mode rotation."""
-        mode_names = [m.display_name for m in self.bot._config.mode_rotation]
-        await ctx.send(f"🔄 Mode rotation: {', '.join(mode_names)}")
-
-    @commands.command(name="uptime")
-    @commands.cooldown(rate=1, per=10, key=commands.BucketType.channel)
-    async def cmd_uptime(self, ctx: commands.Context) -> None:
-        """!uptime — how long the bot has been running."""
-        elapsed = time.monotonic() - self.bot._start_time
-        hours, remainder = divmod(int(elapsed), 3600)
-        minutes, seconds = divmod(remainder, 60)
-
-        total_matches = self.bot._db.get_match_count()
-        with self.bot._overlay._lock:
-            session_matches = self.bot._overlay.session_matches
-
-        if hours > 0:
-            time_str = f"{hours}h {minutes}m"
-        elif minutes > 0:
-            time_str = f"{minutes}m {seconds}s"
-        else:
-            time_str = f"{seconds}s"
-
-        await ctx.send(f"⏱️ Running for {time_str} — {session_matches} matches this session, {total_matches} all time")
 
     # ── Bot Stats commands ─────────────────────────────────────
 
