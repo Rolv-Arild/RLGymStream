@@ -900,23 +900,79 @@ function _eventAge(evt) {
     return evt.timestamp ? Math.max(0, Date.now() / 1000 - evt.timestamp) : 0;
 }
 
+// A goal can be reported three ways, close together: the Stats API's
+// GoalScored (scorer, assister, exact speed; not always sent) and the stat
+// feed's "Goal" and "Assist".  They are merged into one banner.
+const _GOAL_MERGE_S = 3;
+let _goal = null;           // banner on screen: {at, team, scorer, assister, speed}
+let _pendingAssist = null;  // an assist that came before its goal: {at, team, name}
+
+function _evtTime(evt) { return evt.timestamp || Date.now() / 1000; }
+function _evtTeam(evt) { return evt.team_num === 0 ? "blue" : evt.team_num === 1 ? "orange" : null; }
+
+// Stat-feed labels are localized display names: "Goal", "Aerial Goal", ...
+function _isStatfeedGoal(evt) {
+    const name = evt.event_name || "";
+    return evt.event_type === "statfeed" && /goal$/i.test(name) && !/own/i.test(name);
+}
+function _isStatfeedAssist(evt) {
+    return evt.event_type === "statfeed" && /assist$/i.test(evt.event_name || "");
+}
+
 function _showGoalBanner(evt) {
     const age = _eventAge(evt);
     if (age > _BANNER_MAX_AGE_S) return;  // old event replayed after a reload
-    const team = evt.team_num === 0 ? "blue" : evt.team_num === 1 ? "orange" : null;
+    const team = _evtTeam(evt);
     if (!team) return;
-    _clearKickoffSlot();
+    const at = _evtTime(evt);
     const speed = evt.details?.goal_speed_kmh || 0;
-    const detail = [
-        evt.secondary ? `🤝 ${escapeHtml(evt.secondary)}` : "",
-        speed ? `<span class="gb-speed">${speed} kph</span>` : "",
-    ].filter(Boolean).join(" &nbsp;·&nbsp; ");
+    const onScreen = _kickoffSlot().querySelector(".goal-banner:not(.out)");
+    if (_goal && onScreen && _goal.team === team && Math.abs(at - _goal.at) < _GOAL_MERGE_S) {
+        // The same goal again: fill in what's missing (GoalScored's speed is exact)
+        _goal.scorer = evt.primary || _goal.scorer;
+        _goal.assister = evt.secondary || _goal.assister;
+        if (speed && (evt.event_type === "goal" || !_goal.speed)) _goal.speed = speed;
+        _renderGoalDetails();
+        return;
+    }
+    _clearKickoffSlot();
+    const assist = _pendingAssist && _pendingAssist.team === team
+        && Math.abs(at - _pendingAssist.at) < _GOAL_MERGE_S ? _pendingAssist.name : "";
+    _pendingAssist = null;
+    _goal = {at, team, scorer: evt.primary, assister: evt.secondary || assist, speed};
     _kickoffSlot().innerHTML = `<div class="goal-banner ${team}">
         <div class="gb-title">GOAL</div>
-        <div class="gb-scorer">${escapeHtml(evt.primary)}</div>
-        ${detail ? `<div class="gb-detail">${detail}</div>` : ""}
+        <div class="gb-scorer"></div>
+        <div class="gb-detail"></div>
     </div>`;
+    _renderGoalDetails();
     _kickoffTimers.push(setTimeout(_dismissGoalBanner, (_BANNER_MAX_AGE_S - age) * 1000));
+}
+
+function _renderGoalDetails() {
+    const banner = _kickoffSlot().querySelector(".goal-banner");
+    if (!banner || !_goal) return;
+    banner.querySelector(".gb-scorer").textContent = _goal.scorer;
+    const detail = [
+        _goal.assister ? `🤝 ${escapeHtml(_goal.assister)}` : "",
+        _goal.speed ? `<span class="gb-speed">${Math.round(_goal.speed)} kph</span>` : "",
+    ].filter(Boolean).join(" &nbsp;·&nbsp; ");
+    const el = banner.querySelector(".gb-detail");
+    el.innerHTML = detail;
+    el.style.display = detail ? "" : "none";
+}
+
+function _addAssist(evt) {
+    if (_eventAge(evt) > _BANNER_MAX_AGE_S) return;
+    const team = _evtTeam(evt), at = _evtTime(evt);
+    if (_goal && _goal.team === team && Math.abs(at - _goal.at) < _GOAL_MERGE_S) {
+        if (!_goal.assister) {
+            _goal.assister = evt.primary;
+            _renderGoalDetails();
+        }
+    } else {
+        _pendingAssist = {at, team, name: evt.primary};
+    }
 }
 
 function _dismissGoalBanner() {
@@ -1069,11 +1125,15 @@ function _updateTicker(events, totalEventCount) {
 
     for (const evt of newEvents) {
         // Ball speed freeze control
-        if (evt.event_type === "goal") _onGoalScored();
-        else if (evt.event_type === "statfeed" && (evt.event_name === "Goal" || evt.event_name === "AerialGoal" || evt.event_name === "OvertimeGoal")) _onGoalScored();
+        if (evt.event_type === "goal" || _isStatfeedGoal(evt)) _onGoalScored();
         else if (evt.event_type === "countdown") _onCountdownBegin();
 
         if (evt.event_type === "goal") _showGoalBanner(evt);
+        else if (_isStatfeedGoal(evt)) {
+            // No speed in the stat feed: use the ball speed the readout froze on
+            _showGoalBanner({...evt, secondary: "", details: {goal_speed_kmh: _lastNonZeroBallSpeedKmh}});
+        }
+        else if (_isStatfeedAssist(evt)) _addAssist(evt);
         else if (evt.event_type === "countdown") _showKickoffCountdown(evt);
 
         // Don't render non-display events in the ticker
