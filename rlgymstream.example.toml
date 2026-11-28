@@ -122,6 +122,8 @@ mode_rotation = ["1v1", "2v2", "3v3", "solo_2v2", "solo_3v3"]
 # owner_id = ""              # optional: numeric user ID of channel owner (defaults to channel)
 # match_request_cost = 1000  # optional: channel points for the "Request a match" reward (0 = off;
 #                            #   Affiliate/Partner only). Requested matches are not recorded or rated.
+# match_request_name = "Exhibition"  # optional: mode label requested matches show instead of
+#                                    #   "2v2", "1v2", ... ("" = show the mode)
 
 # ── Psyonix Stats API ───────────────────────────────────────────────
 # The Stats API broadcasts live game data over a local websocket.

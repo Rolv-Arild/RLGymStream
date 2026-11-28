@@ -143,6 +143,7 @@ client_secret = ""   # from Twitch Developer Console
 # bot_id = ""        # optional — defaults to channel's user ID
 # owner_id = ""      # optional — defaults to channel's user ID
 # match_request_cost = 1000  # optional — "Request a match" channel-point reward (0 = off)
+# match_request_name = "Exhibition"  # optional — mode label for requested matches ("" = "2v2", ...)
 ```
 
 **Setup steps:**
@@ -162,7 +163,8 @@ Partner channels only), the bot creates a "Request a match" reward. Viewers type
 `Ripple vs Nexto 1v2` (up to 3 a side; every bot must support the bigger team's
 size). Without a mode, the number of names per team decides it: `A vs B` is 1v1,
 `A, B vs C, D` is solo 2v2 and `A vs B, C` is 1v2. The match plays after the
-current one, shows "Requested by …" on the overlay, and is not recorded or rated.
+current one, shows "Requested by …" on the overlay with "Exhibition" (or your
+`match_request_name`) in place of the mode, and is not recorded or rated.
 Only one request waits at a time and never two requested matches in a row: the
 reward is paused until the slot opens. Requests that can't be played are
 refunded. Twitch only lets the app that created a reward refund it, so let the

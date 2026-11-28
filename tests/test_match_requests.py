@@ -288,3 +288,12 @@ def test_sync_recovers_redemptions_after_a_restart(db):
     _sync(fake, is_open=False, pending="kept")
     assert fake.statuses == [("stale", "CANCELED")]
     assert list(fake._requests) == ["kept"]
+
+
+def test_config_match_request_name(tmp_path):
+    from rlgymstream.config import AppConfig
+    cfg_file = tmp_path / "rlgymstream.toml"
+    cfg_file.write_text('[twitch]\nchannel = "x"\n', encoding="utf-8")
+    assert AppConfig.from_toml(cfg_file).match_request_name == "Exhibition"
+    cfg_file.write_text('[twitch]\nchannel = "x"\nmatch_request_name = "Viewer Pick"\n', encoding="utf-8")
+    assert AppConfig.from_toml(cfg_file).match_request_name == "Viewer Pick"

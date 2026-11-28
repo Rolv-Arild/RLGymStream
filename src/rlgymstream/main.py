@@ -242,7 +242,9 @@ async def run(config: AppConfig) -> None:
                 match_state.match_number = 0
                 match_state.requested_by = request.user
                 match_state.request_id = request.redemption_id
-                if uneven:
+                if config.match_request_name:
+                    match_state.mode_display = config.match_request_name
+                elif uneven:
                     match_state.mode_display = request.mode
 
             # Compute win probabilities

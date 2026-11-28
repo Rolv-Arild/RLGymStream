@@ -118,6 +118,7 @@ class AppConfig:
     twitch_bot_id: str = ""       # Twitch user ID of the bot account
     twitch_owner_id: str = ""     # Twitch user ID of the channel owner
     match_request_cost: int = 0   # channel points for "Request a match" (0 = no reward)
+    match_request_name: str = "Exhibition"  # mode label for requested matches ("" = "2v2", "1v2", ...)
     stats_api_port: int = 49123           # Psyonix Stats API websocket port
     stats_api_rate: int = 120              # recommended PacketSendRate in DefaultStatsAPI.ini (max 120)
 
@@ -281,6 +282,7 @@ class AppConfig:
                 cfg.twitch_bot_id = twitch.get("bot_id", "")
                 cfg.twitch_owner_id = twitch.get("owner_id", "")
                 cfg.match_request_cost = int(twitch.get("match_request_cost", 0))
+                cfg.match_request_name = str(twitch.get("match_request_name", cfg.match_request_name))
         else:
             # Fallback: use a local bots/ directory
             cfg.mode_rotation = list(MatchMode)
