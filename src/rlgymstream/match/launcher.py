@@ -262,11 +262,20 @@ class MatchLauncher:
 
         game_map_upk = GAME_MAP_TO_UPK.get(setup.map_name, setup.map_name)
 
+        mutators = None
+        if setup.mutators:
+            mutators = flat.MutatorSettings()
+            for name, value in setup.mutators.items():
+                # The field's enum type comes from its default value
+                setattr(mutators, name, getattr(type(getattr(mutators, name)), value))
+            logger.info("Mutators: %s", setup.mutators)
+
         return flat.MatchConfiguration(
             launcher=flat.Launcher.Epic,
             player_configurations=players,
             game_map_upk=game_map_upk,
             game_mode=flat.GameMode.Soccar,
+            mutators=mutators,
             skip_replays=True,
             instant_start=False,
             auto_start_agents=True,

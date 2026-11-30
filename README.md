@@ -162,7 +162,13 @@ Partner channels only), the bot creates a "Request a match" reward. Viewers type
 `Nexto vs Necto 2v2`, `A, B vs C, D` for solo queue, or uneven teams like
 `Ripple vs Nexto 1v2` (up to 3 a side; every bot must support the bigger team's
 size). Without a mode, the number of names per team decides it: `A vs B` is 1v1,
-`A, B vs C, D` is solo 2v2 and `A vs B, C` is 1v2. The match plays after the
+`A, B vs C, D` is solo 2v2 and `A vs B, C` is 1v2. Up to 4 mutators can follow
+`with`: `Nexto vs Necto 2v2 with cube, low gravity` (`!mutators` lists them; the
+list is `MUTATORS` in `src/rlgymstream/match_requests.py`). Matches stay 5
+minutes, and mutators that could stall a match, confuse the bots or the overlay
+(series, overtime and scoring rules, reverse gravity, multiple balls, game
+speed, rumble items) aren't offered. The
+match plays after the
 current one, shows "Requested by …" on the overlay with "Exhibition" (or your
 `match_request_name`) in place of the mode, and is not recorded or rated.
 Only one request waits at a time and never two requested matches in a row: the
@@ -196,6 +202,7 @@ main process must be up).
 | `!bot <name>` | Bot info — author, description, overall record |
 | `!stats top <stat> <mode>` | Top 5 bots by an average stat in a mode |
 | `!info` | Total matches played, number of active bots |
+| `!mutators` | Mutators a "Request a match" redemption can add |
 | `!winrate <bot>` | Win rate per mode |
 
 Bot names are matched case-insensitively with fuzzy "did you mean?" suggestions.

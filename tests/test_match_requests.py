@@ -26,7 +26,7 @@ def _parse(db, text, modes=ALL):
 
 
 def _names(result):
-    mode, blue, orange = result
+    mode, blue, orange, _ = result
     return mode, [b.name for b in blue], [b.name for b in orange]
 
 
@@ -297,3 +297,75 @@ def test_config_match_request_name(tmp_path):
     assert AppConfig.from_toml(cfg_file).match_request_name == "Exhibition"
     cfg_file.write_text('[twitch]\nchannel = "x"\nmatch_request_name = "Viewer Pick"\n', encoding="utf-8")
     assert AppConfig.from_toml(cfg_file).match_request_name == "Viewer Pick"
+
+
+# ── Mutators ─────────────────────────────────────────────────────────
+
+def test_every_mutator_exists_in_rlbot():
+    from rlbot import flat
+    from rlgymstream.match_requests import MUTATORS
+    settings = flat.MutatorSettings()
+    for name, value, label, _ in MUTATORS:
+        assert hasattr(type(getattr(settings, name)), value), (name, value)
+
+
+def test_mutator_help_fits_in_chat_messages():
+    from rlgymstream.match_requests import MUTATOR_HELP
+    assert all(len(m) <= 500 for m in MUTATOR_HELP)
+
+
+def test_parse_mutators(db, make_bots):
+    make_bots("Nexto", "Necto")
+    mode, blue, orange, mutators = _parse(db, "Nexto vs Necto 2v2 with Cube, low-gravity + 2X Boost")
+    assert mode == "2v2" and len(blue) == 2
+    assert mutators == {"ball_type": "Cube", "gravity": "Low", "boost_strength": "Two"}
+    assert _parse(db, "Nexto vs Necto WITH no demos and first to 3")[3] == {
+        "demolish": "Disabled", "max_score": "ThreeGoals"}
+    assert _parse(db, "Nexto vs Necto")[3] == {}
+
+
+@pytest.mark.parametrize("text, error", [
+    ("Nexto vs Necto with", 'Name mutators after "with"'),
+    ("Nexto vs Necto with moon ball", 'Unknown mutator "moon ball"'),
+    ("Nexto vs Necto with cube, puck", "Cube ball and Puck both set the ball type"),
+    ("Nexto vs Necto with cube, puck, light ball, no boost, low gravity", "up to 4"),
+])
+def test_parse_mutator_errors(db, make_bots, text, error):
+    make_bots("Nexto", "Necto")
+    result = _parse(db, text)
+    assert isinstance(result, str) and error in result, result
+
+
+def test_describe_with_mutators():
+    assert describe("1v1", ["A"], ["B"], {"gravity": "Low", "ball_type": "Cube"}) == \
+        "A vs B (1v1) with Cube ball, Low gravity"
+
+
+def test_requested_setup_keeps_valid_mutators(db, make_bots, monkeypatch):
+    from rlgymstream.match.launcher import MatchLauncher
+    a, b = make_bots("A", "B")
+    req = _request(blue=(a.id,), orange=(b.id,))
+    req.mutators = {"ball_type": "Cube", "jump": "NoJumps"}
+    req = MatchRequest.from_dict(req.to_dict())  # through the API's JSON
+    setup = _requested_setup(db, req, list(MatchMode), None)
+    assert setup.mutators == {"ball_type": "Cube", "jump": "NoJumps"}
+
+    # The match configuration carries them (and a normal match has none)
+    launcher = MatchLauncher(AppConfig())
+    monkeypatch.setattr("rlgymstream.match.launcher.load_player_config", lambda *a, **k: None)
+    config = launcher._build_match_config(setup)
+    assert str(config.mutators.ball_type).endswith("Cube") and str(config.mutators.jump).endswith("NoJumps")
+    setup.mutators = {}
+    assert launcher._build_match_config(setup).mutators is None
+
+    # Anything outside the list (or too many) doesn't play
+    req.mutators = {"game_speed": "SloMo"}
+    assert _requested_setup(db, req, list(MatchMode), None) is None
+
+
+def test_redemption_with_mutators(db, make_bots):
+    make_bots("Nexto", "Necto")
+    fake = _fake_bot(db)
+    _redeem(fake, "Nexto vs Necto with cube")
+    assert fake.submitted[0]["mutators"] == {"ball_type": "Cube"}
+    assert "Nexto vs Necto (1v1) with Cube ball" in fake.said[0]

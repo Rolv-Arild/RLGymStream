@@ -24,7 +24,7 @@ import math
 import random
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from statistics import NormalDist
 
 from openskill.models.weng_lin.plackett_luce import PlackettLuceRating
@@ -64,6 +64,8 @@ class MatchSetup:
     team_blue: list[Bot]
     team_orange: list[Bot]
     map_name: str = "DFHStadium"
+    # RLBot MutatorSettings field → value name (requested matches only)
+    mutators: dict[str, str] = field(default_factory=dict)
 
     @property
     def display_map_name(self) -> str:

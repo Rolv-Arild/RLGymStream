@@ -139,6 +139,7 @@ class OverlayStateProxy:
                 },
                 requested_by=md.get("requested_by", ""),
                 request_id=md.get("request_id", ""),
+                mutators=list(md.get("mutators", [])),
             )
             mr = data.get("match_request", {})
             self.match_request_open = mr.get("open", False)

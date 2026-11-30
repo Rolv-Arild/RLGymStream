@@ -99,6 +99,11 @@ function matchLabel(m) {
         : `Match #${m.match_number}`;
 }
 
+// "Cube ball · Low gravity" for a requested match's mutators ("" if none)
+function mutatorText(m) {
+    return (m.mutators || []).join(" · ");
+}
+
 function rankClass(rank) {
     if (rank === 1) return "gold";
     if (rank === 2) return "silver";

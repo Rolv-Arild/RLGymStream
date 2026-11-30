@@ -50,6 +50,7 @@ class OverlayMatchState:
     # A viewer's channel-point request: not recorded or rated
     requested_by: str = ""
     request_id: str = ""
+    mutators: list[str] = field(default_factory=list)  # display names, requested matches only
     updated_at: float = field(default_factory=time.time)
 
 

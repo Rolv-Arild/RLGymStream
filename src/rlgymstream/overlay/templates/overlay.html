@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <title>RLGymStream</title>
-    <link rel="stylesheet" href="/static/styles.css?v=5">
+    <link rel="stylesheet" href="/static/styles.css?v=6">
     <style>
         /* Badge cards for live in-game display */
         .badge-card {
@@ -128,6 +128,15 @@
             padding: 3px 14px;
             border: 1px solid rgba(168, 85, 247, 0.3);
         }
+        .sb-mutators {
+            font-size: 12px;
+            letter-spacing: 1px;
+            color: #d8b4fe;
+            background: rgba(12, 6, 22, 0.88);
+            border-radius: 6px;
+            padding: 2px 12px;
+        }
+        .sb-mutators:empty { display: none; }
         .top-bar {
             display: flex;
             align-items: center;
@@ -430,6 +439,10 @@
             border-radius: 6px;
             padding: 3px 14px;
         }
+        .fs-sb-mutators {
+            font-size: 13px;
+            color: #d8b4fe;
+        }
         .fs-sb-match-num {
             font-family: 'Orbitron', sans-serif;
             font-size: 11px;
@@ -565,6 +578,7 @@
     <div id="live-top-bar" class="scoreboard-wrapper" style="display:none;">
         <div id="sb-scoreboard" class="top-bar"></div>
         <div id="sb-mode-label" class="sb-mode-label"></div>
+        <div id="sb-mutators" class="sb-mutators"></div>
         <!-- goal banner / kickoff countdown (one at a time) -->
         <div id="sb-kickoff-slot" class="sb-kickoff-slot"></div>
     </div>
@@ -607,7 +621,7 @@
     <div id="idle-leaderboard" class="phase-layer" style="display:none"></div>
 </div>
 
-<script src="/static/overlay.js?v=5"></script>
+<script src="/static/overlay.js?v=6"></script>
 <script>
 let _currentPhase = null;
 const FADE_MS = 300;
@@ -852,6 +866,8 @@ function _updateTopBar(game) {
     if (modeLabel && _currentMatch) {
         modeLabel.textContent = _currentMatch.mode_display || _currentMatch.mode || "";
     }
+    const mutatorsLabel = document.getElementById("sb-mutators");
+    if (mutatorsLabel) mutatorsLabel.textContent = _currentMatch ? mutatorText(_currentMatch) : "";
 
     if (!bar.querySelector(".sb-center")) {
         bar.innerHTML = `
@@ -1225,6 +1241,7 @@ function renderPregame(m, state, el) {
                 <img class="pre-header-logo" src="/static/rlgym.png" alt="">
                 <div class="pre-mode">${escapeHtml(m.mode_display)}</div>
                 <div class="pre-map">${escapeHtml(m.map_name)}</div>
+                ${mutatorText(m) ? `<div class="pre-mutators">${escapeHtml(mutatorText(m))}</div>` : ""}
                 <div class="pre-match-num">${matchLabel(m)}</div>
             </div>
             <div class="pre-teams">
@@ -1519,6 +1536,7 @@ function renderScoreboard(m, state, el) {
             <div class="fs-sb-header">
                 <img class="fs-sb-logo" src="/static/rlgym.png" alt="">
                 <div class="fs-sb-mode">${escapeHtml(m.mode_display || m.mode)}</div>
+                ${mutatorText(m) ? `<div class="fs-sb-mutators">${escapeHtml(mutatorText(m))}</div>` : ""}
                 <div class="fs-sb-match-num">${matchLabel(m)}</div>
             </div>
 

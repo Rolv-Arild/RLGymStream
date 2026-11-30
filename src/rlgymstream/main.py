@@ -23,7 +23,9 @@ from rlgymstream.db.database import Database
 from rlgymstream.db.models import Match as MatchModel, MatchPlayerStats
 from rlgymstream.match.bot_discovery import BotTagError, discover_bots
 from rlgymstream.match.launcher import MatchLauncher
-from rlgymstream.match_requests import MatchRequest, is_uneven, rating_mode, support_tag, team_sizes
+from rlgymstream.match_requests import (
+    MatchRequest, is_uneven, mutator_labels, rating_mode, support_tag, team_sizes, valid_mutators,
+)
 from rlgymstream.matchmaking.matchmaker import STANDARD_MAPS, MatchSetup, pick_match, pick_mode
 from rlgymstream.matchmaking.ratings import (
     configure_defaults, get_leaderboard, is_settled, predict_win_probability, update_ratings,
@@ -242,6 +244,7 @@ async def run(config: AppConfig) -> None:
                 match_state.match_number = 0
                 match_state.requested_by = request.user
                 match_state.request_id = request.redemption_id
+                match_state.mutators = mutator_labels(setup.mutators)
                 if config.match_request_name:
                     match_state.mode_display = config.match_request_name
                 elif uneven:
@@ -504,7 +507,7 @@ def _requested_setup(db: Database, request: MatchRequest, modes: list[MatchMode]
     An uneven match ("1v2") gets the mode whose ratings the overlay shows.
     """
     sizes = team_sizes(request.mode)
-    if sizes is None:
+    if sizes is None or not valid_mutators(request.mutators):
         return None
     mode = MatchMode(rating_mode(request.mode, request.blue_ids, request.orange_ids))
     if not is_uneven(request.mode) and mode not in modes:
@@ -519,7 +522,7 @@ def _requested_setup(db: Database, request: MatchRequest, modes: list[MatchMode]
         teams.append(bots)
     maps = [m for m in STANDARD_MAPS if m != last_map] or STANDARD_MAPS
     return MatchSetup(mode=mode, team_blue=teams[0], team_orange=teams[1],
-                      map_name=random.choice(maps))
+                      map_name=random.choice(maps), mutators=dict(request.mutators))
 
 
 def _stats_api_player_names(setup: MatchSetup) -> set[str]:

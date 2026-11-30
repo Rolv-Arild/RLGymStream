@@ -45,7 +45,7 @@ from twitchio import authentication, eventsub
 from twitchio.ext import commands
 
 from rlgymstream.match_requests import (
-    REWARD_PROMPT, REWARD_TITLE, MatchRequest, describe, parse_match_request,
+    MUTATOR_HELP, REWARD_PROMPT, REWARD_TITLE, MatchRequest, describe, parse_match_request,
 )
 from rlgymstream.matchmaking.ratings import is_settled
 
@@ -224,7 +224,7 @@ class ChatCommands(commands.Component):
     async def cmd_help(self, ctx: commands.Context) -> None:
         await ctx.send(
             "📋 !mmr · !rating · !lb · !match · !h2h · !bot · !winrate · !streak · !last "
-            "· !predict · !stats · !info"
+            "· !predict · !stats · !info · !mutators"
         )
 
     @commands.command(name="mmr")
@@ -327,14 +327,23 @@ class ChatCommands(commands.Component):
         blue = team_label((b.name for b in m.team_blue), m.mode)
         orange = team_label((b.name for b in m.team_orange), m.mode)
         mode_label = m.mode_display or m.mode
+        mutators = f" · {', '.join(m.mutators)}" if m.mutators else ""
 
         if m.phase == "pregame":
-            await ctx.send(f"🎮 [{mode_label}] {blue} vs {orange} — starting soon · {m.map_name}")
+            await ctx.send(f"🎮 [{mode_label}] {blue} vs {orange} — starting soon · {m.map_name}{mutators}")
             return
         state = "final" if m.phase in ("postgame", "scoreboard") else "live"
         await ctx.send(
             f"🎮 [{mode_label}] {blue} {m.score_blue}-{m.score_orange} {orange} — {state} · {m.map_name}"
+            f"{mutators}"
         )
+
+    @commands.command(name="mutators", aliases=["mutator"])
+    @commands.cooldown(rate=1, per=15, key=commands.BucketType.channel)
+    async def cmd_mutators(self, ctx: commands.Context) -> None:
+        """Mutators a channel-point match request can add."""
+        for message in MUTATOR_HELP:
+            await ctx.send(message)
 
     @commands.command(name="h2h", aliases=["headtohead"])
     @commands.cooldown(rate=1, per=5, key=commands.BucketType.chatter)
@@ -1044,17 +1053,17 @@ class RLGymStreamBot(commands.Bot):
             await self._say(f"@{user} {parsed} Points refunded.")
             return
 
-        mode, blue, orange = parsed
+        mode, blue, orange, mutators = parsed
         request = MatchRequest(redemption_id=payload.id, reward_id=self._reward.id, user=user,
                                mode=mode, blue_ids=[b.id for b in blue],
-                               orange_ids=[b.id for b in orange])
+                               orange_ids=[b.id for b in orange], mutators=mutators)
         if not await self._overlay.submit_match_request(request.to_dict()):
             await self._set_redemption_status(payload.id, "CANCELED")
             await self._say(f"@{user} A requested match is already coming up, so try again after "
                             f"the next regular match. Points refunded.")
             return
         self._requests[payload.id] = (user, time.monotonic())
-        matchup = describe(mode, [b.name for b in blue], [b.name for b in orange])
+        matchup = describe(mode, [b.name for b in blue], [b.name for b in orange], mutators)
         await self._say(f"🎟️ @{user} requested {matchup} — it plays after this match (unrated).")
 
     async def _match_request_loop(self) -> None:
