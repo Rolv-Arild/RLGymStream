@@ -468,6 +468,9 @@ class StatsApiClient:
             primary=main_target.get("Name", ""),
             team_num=main_target.get("TeamNum", -1),
             secondary=secondary.get("Name", "") if secondary else "",
+            # Type is the localized label shown in the ticker ("Shot on Goal");
+            # EventName is the fixed internal name ("Shot") the overlay checks
+            details={"stat": data.get("EventName", "")},
         )
         self._live_stats.add_event(event)
 

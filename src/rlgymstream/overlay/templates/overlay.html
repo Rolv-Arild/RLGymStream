@@ -926,13 +926,22 @@ let _pendingAssist = null;  // an assist that came before its goal: {at, team, n
 function _evtTime(evt) { return evt.timestamp || Date.now() / 1000; }
 function _evtTeam(evt) { return evt.team_num === 0 ? "blue" : evt.team_num === 1 ? "orange" : null; }
 
-// Stat-feed labels are localized display names: "Goal", "Aerial Goal", ...
+// Stat-feed events carry the internal stat name in details.stat ("Shot",
+// "Goal", "AerialGoal", ...); event_name is the localized label, where
+// "Shot on Goal" also ends in "Goal".  A goal can also earn a special stat.
+const _GOAL_STATS = new Set(["Goal", "AerialGoal", "BackwardsGoal", "BicycleGoal",
+    "LongGoal", "TurtleGoal", "PoolShot", "OvertimeGoal"]);
 function _isStatfeedGoal(evt) {
-    const name = evt.event_name || "";
-    return evt.event_type === "statfeed" && /goal$/i.test(name) && !/own/i.test(name);
+    if (evt.event_type !== "statfeed") return false;
+    const stat = evt.details?.stat;
+    if (stat) return _GOAL_STATS.has(stat);
+    const name = evt.event_name || "";  // no internal name: go by the label
+    return /goal$/i.test(name) && !/own|shot/i.test(name);
 }
 function _isStatfeedAssist(evt) {
-    return evt.event_type === "statfeed" && /assist$/i.test(evt.event_name || "");
+    if (evt.event_type !== "statfeed") return false;
+    const stat = evt.details?.stat;
+    return stat ? stat === "Assist" : /assist$/i.test(evt.event_name || "");
 }
 
 function _showGoalBanner(evt) {
