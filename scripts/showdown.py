@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime
 import faulthandler
 import json
 import logging
@@ -1806,7 +1807,9 @@ def main():
     parser.add_argument("--first-to", type=int, default=0, metavar="N",
                         help="Rehearsal: stop each game when a team reaches N goals")
     parser.add_argument("--opening-seconds", type=float, metavar="S",
-                        help="Rehearsal: length of the opening countdown (default: 180)")
+                        help="Length of the opening countdown (default: 180)")
+    parser.add_argument("--start-at", metavar="HH:MM",
+                        help="End the opening countdown at this time of day (e.g. 20:00)")
     args = parser.parse_args()
 
     bot_a = BotInfo.from_toml(Path(args.bot_a)) if args.bot_a else None
@@ -1830,13 +1833,27 @@ def main():
                 except ValueError:
                     parser.error(f"Invalid score format for --{mode_key}: '{val}' (expected A-B, e.g. 3-2)")
 
+        opening_seconds = args.opening_seconds
+        if args.start_at:
+            try:
+                at = datetime.datetime.strptime(args.start_at, "%H:%M").time()
+            except ValueError:
+                parser.error(f"Invalid time for --start-at: '{args.start_at}' (expected HH:MM, e.g. 20:00)")
+            now = datetime.datetime.now()
+            end = datetime.datetime.combine(now.date(), at)
+            if end <= now:
+                parser.error(f"--start-at {args.start_at} has already passed")
+            opening_seconds = (end - now).total_seconds()
+            logger.info("Opening countdown ends at %s (in %d:%02d)", args.start_at,
+                        *divmod(int(opening_seconds), 60))
+
         logger.info("Master Chef Showdown: %s vs %s", bot_a.name, bot_b.name)
         launcher = flat.Launcher.Steam if args.launcher == "steam" else flat.Launcher.Epic
         asyncio.run(run_showdown(bot_a, bot_b, args.overlay_port, quick=args.quick,
                                  resume=resume, skip_opening=args.skip_opening,
                                  launcher=launcher, best_of=args.best_of,
                                  first_to=args.first_to,
-                                 opening_seconds=args.opening_seconds))
+                                 opening_seconds=opening_seconds))
 
 
 if __name__ == "__main__":
