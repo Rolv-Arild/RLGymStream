@@ -38,13 +38,21 @@ from rlbot.utils.maps import STANDARD_MAPS, GAME_MAP_TO_UPK
 # Add src to path so we can reuse some utilities
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from rlgymstream.matchmaking.matchmaker import format_map_name
-from rlgymstream.stats_api.client import send_stats_command
+from rlgymstream.stats_api.client import StatsApiClient, send_stats_command
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+# Our own handler: rlbot's get_logger() empties the root logger's handlers
+# (also when MatchManager is created), which would silence this logger
 logger = logging.getLogger("showdown")
+logger.setLevel(logging.INFO)
+logger.propagate = False
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logger.addHandler(_handler)
 
 
 # ── Data models ──────────────────────────────────────────────────────
@@ -65,7 +73,8 @@ class BotInfo:
             data = tomllib.load(f)
         settings = data.get("settings", {})
         details = data.get("details", {})
-        logo = details.get("logo_file", "")
+        # RLBot v5 keeps logo_file under [settings]
+        logo = settings.get("logo_file") or details.get("logo_file", "")
         logo_path = str(path.parent / logo) if logo else None
         return cls(
             name=settings.get("name", path.parent.name),
@@ -213,8 +222,12 @@ async def run_game(
     a_is_blue: bool,
     on_phase: Any = None,
     mercy_diff: int = 0,
+    first_to_one: bool = False,
+    launcher: flat.Launcher = flat.Launcher.Epic,
+    stats_client: StatsApiClient | None = None,
 ) -> GameResult:
-    """Launch a single game and return the result."""
+    """Launch a single game and return the result.  *first_to_one* ends
+    it at the first goal (the game's own max-score mutator)."""
     blue_bot = bot_a if a_is_blue else bot_b
     orange_bot = bot_b if a_is_blue else bot_a
 
@@ -226,7 +239,7 @@ async def run_game(
 
     game_map_upk = GAME_MAP_TO_UPK.get(map_name, map_name)
     match_config = flat.MatchConfiguration(
-        launcher=flat.Launcher.Epic,
+        launcher=launcher,
         player_configurations=players,
         game_map_upk=game_map_upk,
         game_mode=flat.GameMode.Soccar,
@@ -238,6 +251,8 @@ async def run_game(
         enable_state_setting=True,
         wait_for_agents=True,
         auto_save_replay=True,
+        performance_monitor=flat.PerformanceMonitor.NeverShow,
+        mutators=flat.MutatorSettings(max_score=flat.MaxScoreMutator.OneGoal) if first_to_one else None,
     )
 
     loop = asyncio.get_running_loop()
@@ -266,8 +281,11 @@ async def run_game(
                 if not hud_hidden and phase in (
                     flat.MatchPhase.Countdown, flat.MatchPhase.Kickoff, flat.MatchPhase.Active
                 ):
+                    # The game only acts on it over an open connection; the
+                    # client also re-hides it at every kickoff
                     try:
-                        send_stats_command(command="SetHUDVisibility", data={"bVisible": False})
+                        if not (stats_client and stats_client.set_hud_visibility(False)):
+                            send_stats_command(command="SetHUDVisibility", data={"bVisible": False})
                     except Exception:
                         pass
                     try:
@@ -341,10 +359,11 @@ SERIES_MODES = [
 
 async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = False,
                        resume: dict[str, tuple[int, int]] | None = None,
-                       skip_opening: bool = False) -> None:
-    # In quick mode: Bo3 series, short delays
-    best_of = 3 if quick else 7
-    mercy = 1 if quick else 0
+                       skip_opening: bool = False,
+                       launcher: flat.Launcher = flat.Launcher.Epic) -> None:
+    # Quick mode (a dry run): one game per mode, each ending at the first
+    # goal, short delays, and exit shortly after the final screen
+    best_of = 1 if quick else 7
     t_opening = 10 if quick else 180
     t_series_intro = 5 if quick else 60
     t_pregame = 5 if quick else 30
@@ -384,6 +403,11 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
             pass
 
     manager = MatchManager()
+
+    # The Stats API connection hides the in-game HUD (when it connects, when a
+    # match is created and at every kickoff countdown)
+    stats_client = StatsApiClient(port=49123)
+    stats_task = asyncio.create_task(stats_client.run())
 
     try:
         # ── Opening screen ───────────────────────────────────────────
@@ -481,7 +505,8 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
 
                 game_result = await run_game(
                     manager, bot_a, bot_b, team_size, chosen_map, a_is_blue,
-                    on_phase=_on_phase, mercy_diff=mercy,
+                    on_phase=_on_phase, first_to_one=quick, launcher=launcher,
+                    stats_client=stats_client,
                 )
 
                 # Determine who won in terms of A/B
@@ -549,12 +574,17 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
         logger.info("🏆 MASTER CHEF: %s (with %s)", winner_bot.author, winner_bot.name)
         logger.info("=" * 60)
 
-        # Keep final screen up until manually stopped
-        await stop.wait()
+        # Keep final screen up until manually stopped (a dry run ends itself)
+        if quick:
+            await _sleep(10, stop)
+        else:
+            await stop.wait()
 
     except Exception:
         logger.exception("Fatal error in showdown")
     finally:
+        stats_client.stop()
+        stats_task.cancel()
         try:
             manager.shut_down()
         except Exception:
@@ -1108,6 +1138,8 @@ window.renderState = function(state) {
             <div class="sd-final-scores">${scoresHtml}</div>`;
         _show(el);
     }
+};
+
 /* ── Utilities ─── */
 let _countdownInterval = null;
 function _startCountdown(endTimestamp) {
@@ -1127,7 +1159,6 @@ function _startCountdown(endTimestamp) {
     tick();
     _countdownInterval = setInterval(tick, 500);
 }
-};
 </script>
 </body>
 </html>"""
@@ -1246,13 +1277,16 @@ def main():
     parser.add_argument("--preview", action="store_true",
                         help="Preview the overlay with mock data (no games launched)")
     parser.add_argument("--quick", action="store_true",
-                        help="Dry-run: Bo1 series with short delays to verify the full flow")
+                        help="Dry run: one game per mode, each ending at the first goal, "
+                             "short delays, exits after the final screen")
     parser.add_argument("--1v1", dest="score_1v1", metavar="A-B",
                         help="Resume 1v1 series at this score (e.g. 3-2)")
     parser.add_argument("--3v3", dest="score_3v3", metavar="A-B",
                         help="Resume 3v3 series at this score (e.g. 4-1)")
     parser.add_argument("--2v2", dest="score_2v2", metavar="A-B",
                         help="Resume 2v2 series at this score (e.g. 0-0)")
+    parser.add_argument("--launcher", choices=["epic", "steam"], default="epic",
+                        help="Which Rocket League install to start (default: epic)")
     parser.add_argument("--skip-opening", action="store_true",
                         help="Skip the opening countdown screen")
     args = parser.parse_args()
@@ -1279,8 +1313,10 @@ def main():
                     parser.error(f"Invalid score format for --{mode_key}: '{val}' (expected A-B, e.g. 3-2)")
 
         logger.info("Master Chef Showdown: %s vs %s", bot_a.name, bot_b.name)
+        launcher = flat.Launcher.Steam if args.launcher == "steam" else flat.Launcher.Epic
         asyncio.run(run_showdown(bot_a, bot_b, args.overlay_port, quick=args.quick,
-                                 resume=resume, skip_opening=args.skip_opening))
+                                 resume=resume, skip_opening=args.skip_opening,
+                                 launcher=launcher))
 
 
 if __name__ == "__main__":
