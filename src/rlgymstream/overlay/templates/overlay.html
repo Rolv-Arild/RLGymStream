@@ -1342,8 +1342,9 @@ function _buildSingleBadge(bot, teamClass, deltaHtml, isPostgame, suffix, statsN
     const displayName = statsName;
     return `<div class="badge-card ${teamClass}" data-bot-name="${escapeHtml(dataBotName)}">
         <div class="badge-name">${escapeHtml(displayName)}${suffix}${rlbotIcon(bot)}</div>
+        ${bot.mmr != null ? `
         <div class="badge-mmr">${formatMMR(bot.mmr)}${deltaHtml}</div>
-        <div class="badge-mmr-label">MMR</div>
+        <div class="badge-mmr-label">MMR</div>` : ""}
         ${!isPostgame ? `
         <div class="badge-speed"></div>
         <div class="boost-bar-container"><div class="boost-bar-fill" style="width:0%"></div></div>

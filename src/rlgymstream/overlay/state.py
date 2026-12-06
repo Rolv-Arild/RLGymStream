@@ -51,6 +51,7 @@ class OverlayMatchState:
     requested_by: str = ""
     request_id: str = ""
     mutators: list[str] = field(default_factory=list)  # display names, requested matches only
+    match_label: str = ""  # replaces "Match #N" (the showdown's "Game 4")
     updated_at: float = field(default_factory=time.time)
 
 

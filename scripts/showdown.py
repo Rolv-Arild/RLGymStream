@@ -7,6 +7,17 @@ Runs three best-of-7 series (1v1, 3v3, 2v2 in that order).
 First bot to win 2 of the 3 series crowns their maker Master Chef.
 
 No database or rating updates — purely an exhibition match.
+
+The overlay (one OBS browser source, http://127.0.0.1:8090) shows the
+showdown's own full-screen screens (opening, series intro, pre-game, series
+result, final) and, during the games, the 24/7 stream's overlay: the score and
+clock, the bots' badges with live stats, and the post-game scoreboard with
+the series score under it.  That overlay is served on the next port (8091)
+and shown in an iframe.  The screen timings are in TIMINGS.
+
+After the opening countdown the matchup screen stays up until the showdown is
+started: press Enter in this console, or Start on http://127.0.0.1:8090/control
+(which also works as an OBS custom browser dock).
 """
 
 from __future__ import annotations
@@ -19,6 +30,7 @@ import random
 import signal
 import sys
 import time
+import threading
 import tomllib
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -38,6 +50,8 @@ from rlbot.utils.maps import STANDARD_MAPS, GAME_MAP_TO_UPK
 # Add src to path so we can reuse some utilities
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from rlgymstream.matchmaking.matchmaker import format_map_name
+from rlgymstream.overlay.server import create_overlay_app
+from rlgymstream.overlay.state import OverlayBotInfo, OverlayMatchState, OverlayState
 from rlgymstream.stats_api.client import StatsApiClient, send_stats_command
 
 logging.basicConfig(
@@ -63,6 +77,7 @@ class BotInfo:
     name: str = ""
     author: str = ""
     description: str = ""
+    fun_fact: str = ""
     logo_path: str | None = None
     config_path: str = ""
 
@@ -80,9 +95,16 @@ class BotInfo:
             name=settings.get("name", path.parent.name),
             author=details.get("developer", ""),
             description=details.get("description", ""),
+            fun_fact=details.get("fun_fact", ""),
             logo_path=logo_path if logo_path and Path(logo_path).is_file() else None,
             config_path=str(path),
         )
+
+
+def _bot_dict(bot: BotInfo) -> dict[str, Any]:
+    """A bot's details for the overlay."""
+    return {"name": bot.name, "author": bot.author, "description": bot.description,
+            "fun_fact": bot.fun_fact, "logo_path": bot.logo_path}
 
 
 @dataclass
@@ -113,7 +135,9 @@ class SeriesState:
 @dataclass
 class ShowdownState:
     """Full overlay state for the showdown."""
-    phase: str = "idle"         # idle, series_intro, pregame, live, postgame, series_result, final_result
+    # idle (the opening countdown), matchup (until started), series_intro,
+    # pregame, live, postgame, scorecard, series_result, final_result
+    phase: str = "idle"
     bot_a: dict[str, Any] = field(default_factory=dict)
     bot_b: dict[str, Any] = field(default_factory=dict)
     series_order: list[str] = field(default_factory=lambda: ["1v1", "3v3", "2v2"])
@@ -160,7 +184,9 @@ OVERLAY_DIR = Path(__file__).resolve().parent.parent / "src" / "rlgymstream" / "
 STATIC_DIR = OVERLAY_DIR / "static"
 
 
-def create_showdown_app(state: ShowdownState) -> FastAPI:
+def create_showdown_app(state: ShowdownState, on_start: Any = None) -> FastAPI:
+    """The overlay server.  *on_start* starts the showdown from the matchup
+    screen; it returns whether it did."""
     app = FastAPI(title="Master Chef Showdown")
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -177,6 +203,15 @@ def create_showdown_app(state: ShowdownState) -> FastAPI:
     @app.get("/api/state")
     async def api_state():
         return json.loads(state.to_json())
+
+    @app.get("/control", response_class=HTMLResponse)
+    async def control():
+        return CONTROL_HTML
+
+    @app.post("/api/start")
+    async def api_start():
+        started = bool(on_start and on_start())
+        return {"started": started, "phase": state.phase}
 
     @app.get("/api/logo/{side}")
     async def bot_logo(side: str):
@@ -200,6 +235,102 @@ def create_showdown_app(state: ShowdownState) -> FastAPI:
         return EventSourceResponse(gen())
 
     return app
+
+
+# ── The 24/7 stream's in-game overlay ───────────────────────────────
+
+
+class GameOverlay:
+    """The 24/7 stream's overlay for a game: the score and clock, the bots'
+    badges with live stats, goal banners, boost, and the full-screen
+    post-game scoreboard.  It runs on its own port; the showdown page shows
+    it in an iframe under its own screens.
+
+    Its phase is "hidden" (an unknown phase: it shows nothing) while a
+    full-screen showdown screen is up.
+    """
+
+    def __init__(self, bot_a: BotInfo, bot_b: BotInfo):
+        self.state = OverlayState()
+        # No MMR in the showdown: the badges leave it out when it's None
+        self._bots = {
+            "a": OverlayBotInfo(id=1, name=bot_a.name, author=bot_a.author,
+                                mmr=None, logo_path=bot_a.logo_path),
+            "b": OverlayBotInfo(id=2, name=bot_b.name, author=bot_b.author,
+                                mmr=None, logo_path=bot_b.logo_path),
+        }
+        self.match = OverlayMatchState(phase="hidden")
+        self.state.update_match(self.match)
+
+    def new_game(self, mode: str, team_size: int, game_number: int, map_name: str,
+                 a_is_blue: bool, series_line: str) -> None:
+        """Set up the next game, still hidden (the showdown's pre-game
+        screen is up)."""
+        blue, orange = ("a", "b") if a_is_blue else ("b", "a")
+        self.match = OverlayMatchState(
+            phase="hidden",
+            mode=mode,
+            mode_display=f"Master Chef · {mode}",
+            match_label=f"Game {game_number}",
+            map_name=map_name,
+            team_blue=[self._bots[blue]] * team_size,
+            team_orange=[self._bots[orange]] * team_size,
+            # The line under the mode label (live and on the scoreboard)
+            mutators=[series_line],
+        )
+        self.state.set_post_match_stats(None)
+        self.state.update_match(self.match)
+
+    def set_phase(self, phase: str, score_blue: int | None = None,
+                  score_orange: int | None = None) -> None:
+        self.match.phase = phase
+        if score_blue is not None:
+            self.match.score_blue = score_blue
+            self.match.score_orange = score_orange
+        self.state.update_match(self.match)
+
+    def game_over(self, result: GameResult, series_line: str) -> None:
+        """Badges with the final score, while the game celebrates."""
+        self.match.score_blue = result.score_blue
+        self.match.score_orange = result.score_orange
+        self.match.winner = result.winner
+        self.match.mutators = [series_line]
+        self.set_phase("postgame")
+
+    def show_scoreboard(self, stats: dict | None) -> None:
+        self.match.post_match_stats = stats
+        self.state.set_post_match_stats(stats)
+        self.set_phase("scoreboard")
+
+    def hide(self) -> None:
+        self.set_phase("hidden")
+
+    def stats_keys(self) -> set[str]:
+        """The Stats API's keys ("team:name") for this game's players.  RLBot
+        numbers duplicate names across both teams, blue first: "Bot",
+        "Bot (2)", ..."""
+        counts: dict[str, int] = {}
+        keys = set()
+        for team_num, team in ((0, self.match.team_blue), (1, self.match.team_orange)):
+            for bot in team:
+                counts[bot.name] = counts.get(bot.name, 0) + 1
+                n = counts[bot.name]
+                keys.add(f"{team_num}:{bot.name if n == 1 else f'{bot.name} ({n})'}")
+        return keys
+
+
+def _postgame_stats(stats_client: StatsApiClient, keys: set[str]) -> dict | None:
+    """This game's players' post-game stats from the Stats API, or None."""
+    live = stats_client.live_stats
+    if not live.players:
+        return None
+    stats = live.postgame_to_dict()
+    players = {k: v for k, v in stats["players"].items() if k in keys}
+    if not players:
+        logger.warning("Stats API players %s aren't this game's %s; no stats on the score card",
+                       set(stats["players"]), keys)
+        return None
+    return {**stats, "players": players}
 
 
 # ── Match launcher (simplified, no database) ────────────────────────
@@ -356,6 +487,23 @@ SERIES_MODES = [
     ("2v2", 2),
 ]
 
+# Seconds on each screen.  The 24/7 stream shows the pre-game screen for 15 s,
+# lets the game celebrate for 5 s and shows the scoreboard for 15 s; a cast
+# showdown leaves more room to talk.  The pre-game screen stays up while the
+# map loads, until the kickoff countdown.
+TIMINGS = {
+    "opening": 180,        # countdown to the matchup screen (which waits to be started)
+    "series_intro": 30,
+    "pregame": 30,
+    "celebration": 8,      # the in-game "WINNER", with the bots' badges
+    "scorecard": 40,       # the post-game scoreboard with the series score
+    "series_result": 45,
+}
+QUICK_TIMINGS = {
+    "opening": 10, "matchup": 5, "series_intro": 5, "pregame": 5,
+    "celebration": 4, "scorecard": 8, "series_result": 5,
+}
+
 
 async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = False,
                        resume: dict[str, tuple[int, int]] | None = None,
@@ -364,11 +512,7 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
     # Quick mode (a dry run): one game per mode, each ending at the first
     # goal, short delays, and exit shortly after the final screen
     best_of = 1 if quick else 7
-    t_opening = 10 if quick else 180
-    t_series_intro = 5 if quick else 60
-    t_pregame = 5 if quick else 30
-    t_postgame = 5 if quick else 60
-    t_series_result = 5 if quick else 60
+    t = QUICK_TIMINGS if quick else TIMINGS
 
     if quick:
         logger.info("⚡ Quick mode: Bo%d series, short delays", best_of)
@@ -376,23 +520,35 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
     resume = resume or {}
 
     state = ShowdownState()
-    state.bot_a = {
-        "name": bot_a.name, "author": bot_a.author,
-        "description": bot_a.description, "logo_path": bot_a.logo_path,
-    }
-    state.bot_b = {
-        "name": bot_b.name, "author": bot_b.author,
-        "description": bot_b.description, "logo_path": bot_b.logo_path,
-    }
+    state.bot_a = _bot_dict(bot_a)
+    state.bot_b = _bot_dict(bot_b)
     for mode, _ in SERIES_MODES:
         state.series_states[mode] = asdict(SeriesState(mode=mode))
 
+    # Starting the showdown from the matchup screen: Enter in this console,
+    # or Start on the control page
+    start_requested = asyncio.Event()
+
+    def _request_start() -> bool:
+        if state.phase != "matchup" or start_requested.is_set():
+            return False
+        start_requested.set()
+        return True
+
     # Start overlay server
-    app = create_showdown_app(state)
+    app = create_showdown_app(state, on_start=_request_start)
     server_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(server_cfg)
     server_task = asyncio.create_task(server.serve())
     logger.info("Showdown overlay at http://127.0.0.1:%d", port)
+
+    # The 24/7 overlay for the games, shown in an iframe on the next port
+    game_overlay = GameOverlay(bot_a, bot_b)
+    game_server = uvicorn.Server(uvicorn.Config(
+        create_overlay_app(game_overlay.state), host="127.0.0.1", port=port + 1,
+        log_level="warning",
+    ))
+    game_server_task = asyncio.create_task(game_server.serve())
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -402,20 +558,59 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
         except NotImplementedError:
             pass
 
+    def _console_start() -> None:
+        if _request_start():
+            logger.info("Starting the showdown")
+        elif state.phase != "matchup":
+            logger.info("Enter starts the showdown from the matchup screen (now on: %s)", state.phase)
+
+    def _read_console() -> None:
+        for _ in sys.stdin:
+            loop.call_soon_threadsafe(_console_start)
+
+    if sys.stdin is not None and sys.stdin.isatty():
+        threading.Thread(target=_read_console, daemon=True).start()
+
     manager = MatchManager()
 
-    # The Stats API connection hides the in-game HUD (when it connects, when a
-    # match is created and at every kickoff countdown)
-    stats_client = StatsApiClient(port=49123)
+    # The Stats API feeds the game overlay's live stats and the score card,
+    # and hides the in-game HUD (when it connects, when a match is created
+    # and at every kickoff countdown)
+    stats_client = StatsApiClient(
+        port=49123,
+        on_update=lambda: game_overlay.state.update_live_stats(stats_client.live_stats),
+    )
     stats_task = asyncio.create_task(stats_client.run())
+
+    async def _cover(phase: str) -> None:
+        """Show a full-screen showdown screen, then clear the game overlay
+        under it (once the screen has faded in, so the game never shows
+        through)."""
+        state.phase = phase
+        state.bump()
+        await _sleep(1.0, stop)
+        game_overlay.hide()
+
+    def _series_line(series: SeriesState) -> str:
+        return f"{bot_a.name} {series.wins_a} – {series.wins_b} {bot_b.name}"
 
     try:
         # ── Opening screen ───────────────────────────────────────────
         if not skip_opening and not resume:
             state.phase = "idle"
-            state.countdown_end = time.time() + t_opening
+            state.countdown_end = time.time() + t["opening"]
             state.bump()
-            await _sleep(t_opening, stop)
+            await _sleep(t["opening"], stop)
+
+            # ── Matchup: up until the showdown is started ────────────
+            state.phase = "matchup"
+            state.bump()
+            if quick:
+                await _sleep(t["matchup"], stop)  # a dry run starts itself
+            else:
+                logger.info("Matchup screen up. Start the showdown with Enter here, "
+                            "or Start on http://127.0.0.1:%d/control", port)
+                await _wait_any(start_requested, stop)
 
         for mode, team_size in SERIES_MODES:
             if stop.is_set():
@@ -451,11 +646,10 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
             # ── Series intro ─────────────────────────────────────────
             state.current_series = mode
             state.series_states[mode] = asdict(series)
-            state.phase = "series_intro"
-            state.bump()
             logger.info("=" * 60)
             logger.info("SERIES: %s (Best of %d)", mode, series.best_of)
-            await _sleep(t_series_intro, stop)
+            await _cover("series_intro")
+            await _sleep(t["series_intro"] - 1, stop)
             if stop.is_set():
                 break
 
@@ -477,11 +671,9 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
                 state.map_name = format_map_name(chosen_map)
 
                 # ── Pregame ──────────────────────────────────────────
-                state.phase = "pregame"
                 state.score_blue = 0
                 state.score_orange = 0
                 state.series_states[mode] = asdict(series)
-                state.bump()
                 logger.info(
                     "  Game %d: %s (blue) vs %s (orange) on %s",
                     series.current_game,
@@ -489,19 +681,23 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
                     bot_b.name if a_is_blue else bot_a.name,
                     format_map_name(chosen_map),
                 )
-                await _sleep(t_pregame, stop)
+                await _cover("pregame")
+                game_overlay.new_game(mode, team_size, series.current_game,
+                                      state.map_name, a_is_blue, _series_line(series))
+                stats_client.reset()
+                await _sleep(t["pregame"] - 1, stop)
                 if stop.is_set():
                     break
 
                 # ── Play ─────────────────────────────────────────────
+                # The pre-game screen stays up while the map loads, until
+                # the game's first phase (the kickoff countdown)
                 def _on_phase(phase, sb, so):
-                    state.phase = phase if phase != "postgame" else "live"
+                    state.phase = "live"
                     state.score_blue = sb
                     state.score_orange = so
                     state.bump()
-
-                state.phase = "live"
-                state.bump()
+                    game_overlay.set_phase(phase, sb, so)
 
                 game_result = await run_game(
                     manager, bot_a, bot_b, team_size, chosen_map, a_is_blue,
@@ -533,13 +729,20 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
                     series.wins_a, series.wins_b,
                 )
 
-                # Postgame — show in-game scoreboard
+                # ── Postgame: the game's celebration, then the score card
                 state.phase = "postgame"
                 state.score_blue = game_result.score_blue
                 state.score_orange = game_result.score_orange
                 state.series_states[mode] = asdict(series)
                 state.bump()
-                await _sleep(t_postgame, stop)
+                game_overlay.game_over(game_result, _series_line(series))
+                await _sleep(t["celebration"], stop)
+
+                game_overlay.show_scoreboard(
+                    _postgame_stats(stats_client, game_overlay.stats_keys()))
+                state.phase = "scorecard"
+                state.bump()
+                await _sleep(t["scorecard"], stop)
 
             # ── Series result ────────────────────────────────────────
             if series.wins_a >= series.wins_needed:
@@ -551,8 +754,7 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
 
             series.in_progress = False
             state.series_states[mode] = asdict(series)
-            state.phase = "series_result"
-            state.bump()
+            await _cover("series_result")
             logger.info(
                 "  Series %s winner: %s (%d-%d). Overall: %d-%d",
                 mode,
@@ -560,15 +762,14 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
                 series.wins_a, series.wins_b,
                 state.overall_wins_a, state.overall_wins_b,
             )
-            await _sleep(t_series_result, stop)
+            await _sleep(t["series_result"] - 1, stop)
 
         # ── Final result ─────────────────────────────────────────────
         if state.overall_wins_a >= 2:
             state.showdown_winner = "a"
         elif state.overall_wins_b >= 2:
             state.showdown_winner = "b"
-        state.phase = "final_result"
-        state.bump()
+        await _cover("final_result")
         winner_bot = bot_a if state.showdown_winner == "a" else bot_b
         logger.info("=" * 60)
         logger.info("🏆 MASTER CHEF: %s (with %s)", winner_bot.author, winner_bot.name)
@@ -590,7 +791,19 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
         except Exception:
             pass
         server.should_exit = True
+        game_server.should_exit = True
         await server_task
+        await game_server_task
+
+
+async def _wait_any(*events: asyncio.Event) -> None:
+    """Wait until any of *events* is set."""
+    waits = [asyncio.create_task(e.wait()) for e in events]
+    try:
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for w in waits:
+            w.cancel()
 
 
 async def _sleep(seconds: float, stop: asyncio.Event):
@@ -603,11 +816,12 @@ async def _sleep(seconds: float, stop: asyncio.Event):
 # ── Showdown overlay HTML ────────────────────────────────────────────
 
 SHOWDOWN_HTML = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="theme-showdown">
 <head>
 <meta charset="UTF-8">
 <title>Master Chef Showdown</title>
 <link rel="stylesheet" href="/static/styles.css?v=showdown">
+<link rel="stylesheet" href="/static/theme-showdown.css">
 <style>
 body {
     background: transparent;
@@ -637,19 +851,103 @@ body {
     opacity: 1;
 }
 
+/* Full-screen showdown screens */
+.sd-opening, .sd-matchup, .sd-series-intro, .sd-pregame, .sd-series-result, .sd-final {
+    background: var(--sd-screen-bg);
+}
+
 /* ── Idle / Opening ─────────────────────── */
 .sd-opening {
-    background: var(--bg);
     flex-direction: column;
     gap: 24px;
 }
+.sd-opening-vs {
+    font-size: 30px;
+    font-weight: 600;
+    letter-spacing: 1px;
+}
+.sd-opening-vs .vs { color: var(--text-dim); font-weight: 400; margin: 0 14px; }
+
+/* ── Matchup (until the showdown is started) ── */
+.sd-matchup {
+    flex-direction: column;
+    gap: 36px;
+}
+.sd-title.small { font-size: 34px; letter-spacing: 6px; }
+.sd-mu-cards {
+    display: flex;
+    align-items: stretch;
+    gap: 48px;
+}
+.sd-mu-card {
+    width: 600px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: 32px 36px 28px;
+    background: var(--sd-panel);
+    border: 1px solid var(--sd-rim);
+    border-radius: 20px;
+}
+.sd-mu-card.blue   { border-top: 4px solid var(--blue); }
+.sd-mu-card.orange { border-top: 4px solid var(--orange); }
+.sd-mu-logo {
+    width: 150px;
+    height: 150px;
+    border-radius: 18px;
+    object-fit: contain;
+    margin-bottom: 16px;
+}
+.sd-mu-name { font-size: 46px; font-weight: 700; line-height: 1.1; }
+.sd-mu-card.blue .sd-mu-name   { color: #60a5fa; }
+.sd-mu-card.orange .sd-mu-name { color: #fb923c; }
+.sd-mu-author { font-size: 19px; color: var(--accent-light); margin-top: 6px; }
+.sd-mu-desc {
+    font-size: 17px;
+    color: var(--text);
+    line-height: 1.5;
+    margin-top: 18px;
+}
+.sd-mu-fact {
+    font-size: 15px;
+    color: var(--text-dim);
+    font-style: italic;
+    margin-top: auto;
+    padding-top: 16px;
+}
+.sd-mu-vs {
+    align-self: center;
+    font-family: 'Orbitron', sans-serif;
+    font-size: 44px;
+    color: var(--accent);
+    opacity: 0.8;
+}
+.sd-mu-format { display: flex; gap: 20px; }
+.sd-mu-series {
+    width: 200px;
+    padding: 14px 0;
+    text-align: center;
+    background: var(--sd-panel);
+    border: 1px solid var(--sd-rim);
+    border-radius: 14px;
+}
+.sd-mu-series-num { font-size: 12px; color: var(--text-dim); letter-spacing: 3px; }
+.sd-mu-series-mode {
+    font-family: 'Orbitron', sans-serif;
+    font-size: 34px;
+    color: var(--accent);
+    margin: 2px 0;
+}
+.sd-mu-series-bo { font-size: 13px; color: var(--text-dim); }
+.sd-mu-crown { font-size: 20px; color: var(--text-dim); }
 .sd-title {
     font-family: 'Orbitron', sans-serif;
     font-size: 52px;
     color: var(--accent);
     letter-spacing: 8px;
     text-transform: uppercase;
-    text-shadow: 0 0 30px rgba(123, 47, 242, 0.5);
+    text-shadow: 0 0 30px var(--sd-glow);
 }
 .sd-subtitle {
     font-size: 22px;
@@ -703,15 +1001,14 @@ body {
 }
 .sd-countdown {
     font-family: 'Orbitron', sans-serif;
-    font-size: 32px;
-    color: var(--gold);
-    margin-top: 24px;
+    font-size: 44px;
+    color: var(--accent-light);
+    margin-top: 28px;
     letter-spacing: 4px;
 }
 
 /* ── Series Intro ───────────────────────── */
 .sd-series-intro {
-    background: var(--bg);
     flex-direction: column;
     gap: 24px;
 }
@@ -736,7 +1033,6 @@ body {
 
 /* ── Pregame ────────────────────────────── */
 .sd-pregame {
-    background: var(--bg);
     flex-direction: column;
     padding: 40px 80px;
 }
@@ -802,33 +1098,63 @@ body {
 .sd-score-dot.won-a { background: var(--blue); border-color: var(--blue); }
 .sd-score-dot.won-b { background: var(--orange); border-color: var(--orange); }
 
-/* ── Live badges ────────────────────────── */
-.sd-live-badges {
+/* ── The 24/7 overlay for the games (live, scoreboard) ── */
+#game-overlay {
     position: absolute;
-    top: 16px;
-    z-index: 10;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    border: 0;
+    background: transparent;
 }
-.sd-live-badges.left { left: 16px; }
-.sd-live-badges.right { right: 16px; }
-.sd-badge {
-    background: rgba(12, 6, 22, 0.85);
-    border-radius: 10px;
-    padding: 10px 18px;
-    min-width: 160px;
+.sd-layer { z-index: 1; }
+
+/* ── Score card: the series under the 24/7 scoreboard ── */
+.sd-scorecard {
+    align-items: flex-end;
+    justify-content: center;
+    padding-bottom: 56px;
+    pointer-events: none;
 }
-.sd-badge.blue { border-left: 3px solid var(--blue); }
-.sd-badge.orange { border-right: 3px solid var(--orange); text-align: right; }
-.sd-badge-name { font-size: 20px; font-weight: 600; }
-.sd-badge-series {
+.sd-sc-strip {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    background: var(--sd-panel);
+    border: 1px solid var(--sd-rim);
+    border-radius: 16px;
+    padding: 14px 40px;
+}
+.sd-sc-label {
     font-family: 'Orbitron', sans-serif;
-    font-size: 14px;
-    color: var(--text-dim);
-    margin-top: 2px;
+    font-size: 13px;
+    color: var(--accent-light);
+    letter-spacing: 3px;
+}
+.sd-sc-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    font-size: 22px;
+    font-weight: 600;
+}
+.sd-sc-num {
+    font-family: 'Orbitron', sans-serif;
+    font-size: 28px;
+    color: #f0f0f0;
+    min-width: 28px;
+    text-align: center;
+}
+.sd-sc-dots { display: flex; gap: 8px; }
+.sd-sc-note {
+    font-size: 15px;
+    color: var(--gold);
+    letter-spacing: 1px;
 }
 
 /* ── Series result ──────────────────────── */
 .sd-series-result {
-    background: var(--bg);
     flex-direction: column;
     gap: 20px;
 }
@@ -844,7 +1170,6 @@ body {
 
 /* ── Final result ───────────────────────── */
 .sd-final {
-    background: var(--bg);
     flex-direction: column;
     gap: 24px;
 }
@@ -882,11 +1207,12 @@ body {
 </head>
 <body>
 <div id="overlay">
+    <iframe id="game-overlay" title="game overlay"></iframe>
     <div id="layer-idle" class="sd-layer sd-opening"></div>
+    <div id="layer-matchup" class="sd-layer sd-matchup"></div>
     <div id="layer-series_intro" class="sd-layer sd-series-intro"></div>
     <div id="layer-pregame" class="sd-layer sd-pregame"></div>
-    <div id="layer-live-blue" class="sd-live-badges left" style="display:none;"></div>
-    <div id="layer-live-orange" class="sd-live-badges right" style="display:none;"></div>
+    <div id="layer-scorecard" class="sd-layer sd-scorecard"></div>
     <div id="layer-series_result" class="sd-layer sd-series-result"></div>
     <div id="layer-final_result" class="sd-layer sd-final"></div>
 </div>
@@ -906,10 +1232,10 @@ function logoUrl(side) { return `/api/logo/${side}`; }
 function _allLayers() {
     return [
         document.getElementById("layer-idle"),
+        document.getElementById("layer-matchup"),
         document.getElementById("layer-series_intro"),
         document.getElementById("layer-pregame"),
-        document.getElementById("layer-live-blue"),
-        document.getElementById("layer-live-orange"),
+        document.getElementById("layer-scorecard"),
         document.getElementById("layer-series_result"),
         document.getElementById("layer-final_result"),
     ];
@@ -931,10 +1257,21 @@ function _show(el, display) {
     el.classList.add("active");
 }
 
+// The games themselves show the 24/7 overlay (in the iframe) only
 function phaseGroup(p) {
-    if (p === "countdown" || p === "live" || p === "replay") return "live";
-    if (p === "postgame") return "postgame_badges";
+    if (p === "countdown" || p === "live" || p === "replay" || p === "postgame") return "game";
     return p;
+}
+
+// The 24/7 overlay is served on the next port
+document.getElementById("game-overlay").src =
+    `${location.protocol}//${location.hostname}:${Number(location.port) + 1}/?theme=showdown`;
+
+// Series score dots: filled for each game won, of the wins needed
+function scoreDots(wins, needed, cls) {
+    let html = "";
+    for (let i = 0; i < needed; i++) html += `<div class="sd-score-dot ${i < wins ? cls : ''}"></div>`;
+    return html;
 }
 
 window.renderState = function(state) {
@@ -953,35 +1290,48 @@ window.renderState = function(state) {
         // Countdown timer
         let countdownHtml = "";
         if (state.countdown_end > 0) {
-            countdownHtml = `<div id="sd-countdown" class="sd-countdown"></div>`;
+            countdownHtml = `<div id="sd-countdown" class="sd-countdown"></div>
+                <div class="sd-subtitle" style="letter-spacing:6px;">STARTING SOON</div>`;
         }
         el.innerHTML = `
-            <img class="sd-bot-logo" src="/static/rlgym.png" alt="" style="width:64px;height:64px;">
+            <img class="sd-bot-logo" src="/static/rlgym.png" alt="" style="width:72px;height:72px;background:none;">
             <div class="sd-title">MASTER CHEF SHOWDOWN</div>
-            <div class="sd-subtitle">Best of 3 Series — 1v1 · 3v3 · 2v2</div>
-            <div class="sd-vs-block">
-                <div class="sd-bot-card">
-                    ${a.logo_path ? `<img class="sd-bot-logo" src="${logoUrl('a')}" alt="">` : ""}
-                    <div class="sd-bot-name">${escHtml(a.name)}</div>
-                    <div class="sd-bot-author">by ${escHtml(a.author)}</div>
-                    ${a.description ? `<div class="sd-bot-desc">${escHtml(a.description)}</div>` : ""}
-                </div>
-                <div class="sd-vs-text">VS</div>
-                <div class="sd-bot-card">
-                    ${b.logo_path ? `<img class="sd-bot-logo" src="${logoUrl('b')}" alt="">` : ""}
-                    <div class="sd-bot-name">${escHtml(b.name)}</div>
-                    <div class="sd-bot-author">by ${escHtml(b.author)}</div>
-                    ${b.description ? `<div class="sd-bot-desc">${escHtml(b.description)}</div>` : ""}
-                </div>
-            </div>
-            <div class="sd-format">
-                Three best-of-7 series: <strong>1v1</strong>, then <strong>3v3</strong>, then <strong>2v2</strong><br>
-                First to win 2 series crowns their maker <span style="color:var(--gold);">Master Chef</span> 👨‍🍳
+            <div class="sd-opening-vs">
+                <span style="color:#60a5fa;">${escHtml(a.name)}</span><span class="vs">vs</span><span style="color:#fb923c;">${escHtml(b.name)}</span>
             </div>
             ${countdownHtml}`;
         _show(el);
         // Start countdown ticker
         if (state.countdown_end > 0) _startCountdown(state.countdown_end);
+
+    } else if (pg === "matchup") {
+        // Up while the casters introduce the match, until it's started
+        const el = document.getElementById("layer-matchup");
+        const card = (bot, side, team) => `
+            <div class="sd-mu-card ${team}">
+                ${bot.logo_path ? `<img class="sd-mu-logo" src="${logoUrl(side)}" alt="">` : ""}
+                <div class="sd-mu-name">${escHtml(bot.name)}</div>
+                ${bot.author ? `<div class="sd-mu-author">by ${escHtml(bot.author)}</div>` : ""}
+                ${bot.description ? `<div class="sd-mu-desc">${escHtml(bot.description)}</div>` : ""}
+                ${bot.fun_fact ? `<div class="sd-mu-fact">${escHtml(bot.fun_fact)}</div>` : ""}
+            </div>`;
+        const bestOf = curSeries.best_of || 7;
+        const series = state.series_order.map((mode, i) => `
+            <div class="sd-mu-series">
+                <div class="sd-mu-series-num">SERIES ${i + 1}</div>
+                <div class="sd-mu-series-mode">${escHtml(mode.toUpperCase())}</div>
+                <div class="sd-mu-series-bo">Best of ${bestOf}</div>
+            </div>`).join("");
+        el.innerHTML = `
+            <div class="sd-title small">MASTER CHEF SHOWDOWN</div>
+            <div class="sd-mu-cards">
+                ${card(a, "a", "blue")}
+                <div class="sd-mu-vs">VS</div>
+                ${card(b, "b", "orange")}
+            </div>
+            <div class="sd-mu-format">${series}</div>
+            <div class="sd-mu-crown">First to win 2 series crowns their maker <span style="color:var(--accent-light);">Master Chef</span> 👨‍🍳</div>`;
+        _show(el);
 
     } else if (pg === "series_intro") {
         const el = document.getElementById("layer-series_intro");
@@ -1046,49 +1396,36 @@ window.renderState = function(state) {
             </div>`;
         _show(el);
 
-    } else if (pg === "live" || pg === "postgame_badges") {
-        const blueEl = document.getElementById("layer-live-blue");
-        const orangeEl = document.getElementById("layer-live-orange");
-        const aIsBlue = state.a_is_blue;
-        const blueBot = aIsBlue ? a : b;
-        const orangeBot = aIsBlue ? b : a;
+    } else if (pg === "scorecard") {
+        // The series under the 24/7 scoreboard (which the iframe shows)
+        const el = document.getElementById("layer-scorecard");
         const wa = curSeries.wins_a || 0;
         const wb = curSeries.wins_b || 0;
-
-        const oa = state.overall_wins_a || 0;
-        const ob = state.overall_wins_b || 0;
-
-        function seriesLines(isA) {
-            let lines = "";
-            for (const mode of state.series_order) {
-                const s = state.series_states[mode] || {};
-                const swa = s.wins_a || 0;
-                const swb = s.wins_b || 0;
-                const myW = isA ? swa : swb;
-                const thW = isA ? swb : swa;
-                const isCurrent = mode === state.current_series;
-                const style = isCurrent ? "color:#f0f0f0;" : "";
-                let indicator = "";
-                if (s.series_winner) {
-                    const won = (s.series_winner === "a") === isA;
-                    indicator = won ? ' <span style="color:#4ade80;">✓</span>' : ' <span style="color:#f87171;">✗</span>';
-                }
-                lines += `<div class="sd-badge-series" style="${style}">${mode.toUpperCase()} ${myW}-${thW}${indicator}</div>`;
-            }
-            return lines;
+        const needed = Math.floor((curSeries.best_of || 7) / 2) + 1;
+        const seriesIdx = state.series_order.indexOf(state.current_series) + 1;
+        let note = "";
+        if (wa >= needed || wb >= needed) {
+            note = `${escHtml(wa >= needed ? a.name : b.name)} wins the ${escHtml(state.current_series)} series`;
+        } else if (wa === needed - 1 || wb === needed - 1) {
+            const both = wa === needed - 1 && wb === needed - 1;
+            note = both ? "Next game decides the series"
+                        : `Series point for ${escHtml(wa === needed - 1 ? a.name : b.name)}`;
         }
-
-        const blueIsA = aIsBlue;
-        blueEl.innerHTML = `<div class="sd-badge blue">
-            <div class="sd-badge-name">${escHtml(blueBot.name)}</div>
-            ${seriesLines(blueIsA)}
-        </div>`;
-        orangeEl.innerHTML = `<div class="sd-badge orange">
-            <div class="sd-badge-name">${escHtml(orangeBot.name)}</div>
-            ${seriesLines(!blueIsA)}
-        </div>`;
-        _show(blueEl);
-        _show(orangeEl);
+        el.innerHTML = `
+            <div class="sd-sc-strip">
+                <div class="sd-sc-label">${escHtml(state.current_series.toUpperCase())} SERIES · BEST OF ${curSeries.best_of || 7} · SERIES ${seriesIdx} OF 3</div>
+                <div class="sd-sc-row">
+                    <span style="color:var(--blue);">${escHtml(a.name)}</span>
+                    <div class="sd-sc-dots">${scoreDots(wa, needed, "won-a")}</div>
+                    <span class="sd-sc-num">${wa}</span>
+                    <span style="color:var(--text-dim);">–</span>
+                    <span class="sd-sc-num">${wb}</span>
+                    <div class="sd-sc-dots">${scoreDots(wb, needed, "won-b")}</div>
+                    <span style="color:var(--orange);">${escHtml(b.name)}</span>
+                </div>
+                ${note ? `<div class="sd-sc-note">${note}</div>` : ""}
+            </div>`;
+        _show(el);
 
     } else if (pg === "series_result") {
         const el = document.getElementById("layer-series_result");
@@ -1150,15 +1487,78 @@ function _startCountdown(endTimestamp) {
         const remaining = Math.max(0, Math.ceil(endTimestamp - Date.now() / 1000));
         const m = Math.floor(remaining / 60);
         const s = remaining % 60;
-        el.textContent = "Starting in " + m + ":" + String(s).padStart(2, "0");
+        el.textContent = m + ":" + String(s).padStart(2, "0");
         if (remaining <= 0) {
-            el.textContent = "Starting...";
+            el.textContent = "";
             clearInterval(_countdownInterval);
         }
     }
     tick();
     _countdownInterval = setInterval(tick, 500);
 }
+</script>
+</body>
+</html>"""
+
+
+# ── Control page (a browser tab or an OBS custom browser dock) ───────
+
+CONTROL_HTML = r"""<!DOCTYPE html>
+<html lang="en" class="theme-showdown">
+<head>
+<meta charset="UTF-8">
+<title>Showdown control</title>
+<link rel="stylesheet" href="/static/styles.css?v=showdown">
+<link rel="stylesheet" href="/static/theme-showdown.css">
+<style>
+body { width: auto; height: auto; min-height: 100vh; overflow: auto;
+       background: var(--bg); padding: 16px; font-size: 15px; }
+h1 { font-family: 'Orbitron', sans-serif; font-size: 15px; letter-spacing: 3px; color: var(--accent); }
+#phase { margin-top: 12px; font-size: 18px; font-weight: 600; }
+#detail { margin-top: 4px; color: var(--text-dim); }
+#start { margin-top: 16px; width: 100%; padding: 16px; font-size: 20px; font-weight: 700;
+         font-family: 'Poppins', sans-serif; border: 0; border-radius: 10px; cursor: pointer;
+         background: var(--accent); color: #1a1205; }
+#start:disabled { background: #3a3326; color: #7d7462; cursor: default; }
+#note { margin-top: 8px; font-size: 13px; color: var(--text-dim); }
+</style>
+</head>
+<body>
+<h1>MASTER CHEF SHOWDOWN</h1>
+<div id="phase">Connecting…</div>
+<div id="detail"></div>
+<button id="start" disabled>Start the showdown</button>
+<div id="note">Starts the first series from the matchup screen (the screen after the opening countdown).</div>
+<script>
+const PHASES = {
+    idle: "Opening countdown", matchup: "Matchup: waiting for the start",
+    series_intro: "Series intro", pregame: "Pre-game", countdown: "Kickoff countdown",
+    live: "Playing", replay: "Replay", postgame: "Game over", scorecard: "Score card",
+    series_result: "Series result", final_result: "Final result",
+};
+const btn = document.getElementById("start");
+async function refresh() {
+    try {
+        const s = await (await fetch("/api/state")).json();
+        document.getElementById("phase").textContent = PHASES[s.phase] || s.phase;
+        const cur = s.series_states[s.current_series];
+        document.getElementById("detail").textContent = cur && s.current_series
+            ? `${s.current_series} series: ${s.bot_a.name} ${cur.wins_a} – ${cur.wins_b} ${s.bot_b.name}`
+              + ` · series won ${s.overall_wins_a} – ${s.overall_wins_b}`
+            : `${s.bot_a.name} vs ${s.bot_b.name}`;
+        btn.disabled = s.phase !== "matchup";
+    } catch (e) {
+        document.getElementById("phase").textContent = "Not connected to the showdown";
+        btn.disabled = true;
+    }
+}
+btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    await fetch("/api/start", {method: "POST"});
+    refresh();
+});
+refresh();
+setInterval(refresh, 1000);
 </script>
 </body>
 </html>"""
@@ -1172,8 +1572,8 @@ async def run_preview(port: int, bot_a: BotInfo | None, bot_b: BotInfo | None) -
     b = bot_b or BotInfo(name="BetaBot", author="Bob", description="A classic rule-based bot with excellent mechanics.")
 
     state = ShowdownState()
-    state.bot_a = {"name": a.name, "author": a.author, "description": a.description, "logo_path": a.logo_path}
-    state.bot_b = {"name": b.name, "author": b.author, "description": b.description, "logo_path": b.logo_path}
+    state.bot_a = _bot_dict(a)
+    state.bot_b = _bot_dict(b)
     for mode, _ in SERIES_MODES:
         state.series_states[mode] = asdict(SeriesState(mode=mode))
 
@@ -1182,6 +1582,12 @@ async def run_preview(port: int, bot_a: BotInfo | None, bot_b: BotInfo | None) -
     server = uvicorn.Server(server_cfg)
     server_task = asyncio.create_task(server.serve())
     logger.info("Preview overlay at http://127.0.0.1:%d — cycling through phases…", port)
+    game_overlay = GameOverlay(a, b)
+    game_server = uvicorn.Server(uvicorn.Config(
+        create_overlay_app(game_overlay.state), host="127.0.0.1", port=port + 1,
+        log_level="warning",
+    ))
+    game_server_task = asyncio.create_task(game_server.serve())
 
     stop = asyncio.Event()
 
@@ -1189,8 +1595,14 @@ async def run_preview(port: int, bot_a: BotInfo | None, bot_b: BotInfo | None) -
         while not stop.is_set():
             # 1. Opening
             state.phase = "idle"
+            state.countdown_end = time.time() + 8
             state.bump()
             logger.info("Phase: idle (opening)")
+            await _sleep(8, stop)
+
+            state.phase = "matchup"
+            state.bump()
+            logger.info("Phase: matchup")
             await _sleep(8, stop)
 
             # 2. Series intro — 1v1
@@ -1210,25 +1622,35 @@ async def run_preview(port: int, bot_a: BotInfo | None, bot_b: BotInfo | None) -
             state.score_orange = 0
             state.bump()
             logger.info("Phase: pregame")
+            ss.wins_a, ss.wins_b = 2, 1
+            game_overlay.new_game("1v1", 1, 4, state.map_name, True,
+                                  f"{a.name} 2 – 1 {b.name}")
             await _sleep(8, stop)
 
-            # 4. Live
+            # 4. Live (the 24/7 overlay; without the Stats API only the badges show)
             state.phase = "live"
-            state.score_blue = 2
-            state.score_orange = 1
             state.bump()
+            game_overlay.set_phase("live", 2, 1)
             logger.info("Phase: live")
             await _sleep(6, stop)
 
-            # 5. Postgame badges
+            # 5. Postgame badges, then the score card
+            ss.wins_a = 3
+            state.series_states["1v1"] = asdict(ss)
             state.phase = "postgame"
-            state.score_blue = 3
-            state.score_orange = 1
             state.bump()
+            game_overlay.game_over(GameResult(3, 1, "blue", state.map_name),
+                                   f"{a.name} 3 – 1 {b.name}")
             logger.info("Phase: postgame")
-            await _sleep(6, stop)
+            await _sleep(4, stop)
+            game_overlay.show_scoreboard(_mock_postgame_stats(a.name, b.name))
+            state.phase = "scorecard"
+            state.bump()
+            logger.info("Phase: scorecard")
+            await _sleep(10, stop)
 
             # 6. Series result
+            game_overlay.hide()
             ss.wins_a = 4
             ss.wins_b = 2
             ss.series_winner = "a"
@@ -1265,7 +1687,22 @@ async def run_preview(port: int, bot_a: BotInfo | None, bot_b: BotInfo | None) -
         pass
     finally:
         server.should_exit = True
+        game_server.should_exit = True
         await server_task
+        await game_server_task
+
+
+def _mock_postgame_stats(name_a: str, name_b: str) -> dict:
+    """Made-up post-game stats for the preview's score card."""
+    def player(name, team, score, goals, shots, saves, touches):
+        return {"name": name, "team_num": team, "score": score, "goals": goals,
+                "shots": shots, "assists": 0, "saves": saves, "demos": 1,
+                "touches": touches, "avg_boost": 41.2, "bpm": 512.0,
+                "avg_speed": 1480.0, "pct_supersonic": 18.5, "pct_ground": 61.0,
+                "pct_wall": 9.0, "pct_air": 30.0}
+    return {"players": {f"0:{name_a}": player(name_a, 0, 612, 3, 6, 2, 41),
+                        f"1:{name_b}": player(name_b, 1, 388, 1, 4, 3, 37)},
+            "events": []}
 
 
 def main():

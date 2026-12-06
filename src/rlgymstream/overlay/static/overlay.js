@@ -78,6 +78,18 @@
 
 /* ── Helper utilities ──────────────────────────────────────── */
 
+// An optional theme (?theme=showdown): a class on <html> and its stylesheet,
+// /static/theme-<name>.css, after the page's own styles
+(function () {
+    const theme = new URLSearchParams(location.search).get("theme");
+    if (!theme || !/^[a-z0-9-]+$/.test(theme)) return;
+    document.documentElement.classList.add("theme-" + theme);
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = "/static/theme-" + theme + ".css";
+    document.head.appendChild(link);
+})();
+
 function escapeHtml(str) {
     const div = document.createElement("div");
     div.textContent = str;
@@ -92,8 +104,10 @@ function formatMMR(mmr) {
     return mmr != null ? String(mmr) : "—";
 }
 
-// "Match #123", or who requested it (requested matches aren't recorded)
+// "Match #123", or who requested it (requested matches aren't recorded);
+// the showdown sets its own label ("Game 4")
 function matchLabel(m) {
+    if (m.match_label) return escapeHtml(m.match_label);
     return m.requested_by
         ? `🎟️ Requested by ${escapeHtml(m.requested_by)}`
         : `Match #${m.match_number}`;

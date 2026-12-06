@@ -1,0 +1,66 @@
+/* The Master Chef showdown's look: brass gold on warm black, in place of the
+   24/7 stream's violet.  The showdown's own pages link it; the 24/7 overlay
+   loads it for ?theme=showdown (overlay.js), which the showdown's iframe uses.
+   Team colours, the layout and every feature stay as they are. */
+
+html.theme-showdown {
+    --bg: #0d0a05;
+    --bg-light: #1f170b;
+    --bg-badge: rgba(16, 12, 6, 0.86);
+    --text-dim: #c4b493;
+    --accent: #e8b04a;
+    --accent-light: #f3cd7c;
+    --purple-glow: rgba(232, 176, 74, 0.25);
+
+    --sd-panel: rgba(16, 12, 6, 0.88);
+    --sd-rim: rgba(232, 176, 74, 0.38);
+    --sd-glow: rgba(232, 176, 74, 0.45);
+    --sd-screen-bg: radial-gradient(ellipse at 50% 40%, rgb(44, 32, 12) 0%, rgb(10, 8, 4) 100%);
+}
+
+/* ── Live: the panels over the game ── */
+.theme-showdown .badge-card,
+.theme-showdown .top-bar,
+.theme-showdown .sb-mode-label,
+.theme-showdown .sb-mutators,
+.theme-showdown .kickoff-countdown,
+.theme-showdown .goal-banner,
+.theme-showdown .ticker-event,
+.theme-showdown .ball-speed-indicator,
+.theme-showdown .current-player-box {
+    background: var(--sd-panel);
+}
+.theme-showdown .boost-arc-backing { fill: var(--sd-panel); }
+
+/* A gold rim on the badges and the scoreboard */
+.theme-showdown .badge-card { box-shadow: inset 0 2px 0 var(--sd-rim); }
+.theme-showdown .top-bar {
+    border: 1px solid var(--sd-rim);
+    box-shadow: 0 0 18px rgba(232, 176, 74, 0.18);
+}
+.theme-showdown .sb-mode-label {
+    color: var(--accent);
+    border-color: var(--sd-rim);
+}
+.theme-showdown .sb-mutators {
+    color: #f3e3bf;
+    border: 1px solid rgba(232, 176, 74, 0.2);
+}
+.theme-showdown .kickoff-countdown { border-color: var(--sd-rim); }
+.theme-showdown .badge-mmr-label,
+.theme-showdown .badge-count,
+.theme-showdown .current-player-box { color: var(--text-dim); }
+
+/* ── The full-screen post-game scoreboard ── */
+.theme-showdown .fs-scoreboard { background: var(--sd-screen-bg); }
+.theme-showdown .fs-sb-mode {
+    color: var(--accent);
+    background: rgba(232, 176, 74, 0.1);
+    border-color: var(--sd-rim);
+}
+.theme-showdown .fs-sb-mutators { color: #f3e3bf; }
+.theme-showdown .fs-sb-match-num { color: var(--text-dim); }
+.theme-showdown .fs-sb-score-banner {
+    background: var(--sd-panel);
+    border: 1px solid rgba(232, 176, 74, 0.25);
+}
