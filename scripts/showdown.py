@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import faulthandler
 import json
 import logging
 import random
@@ -537,7 +538,9 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
 
     # Start overlay server
     app = create_showdown_app(state, on_start=_request_start)
-    server_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    # Open overlay connections (event streams) hold a shutdown up for at most 3 s
+    server_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning",
+                                timeout_graceful_shutdown=3)
     server = uvicorn.Server(server_cfg)
     server_task = asyncio.create_task(server.serve())
     logger.info("Showdown overlay at http://127.0.0.1:%d", port)
@@ -546,7 +549,7 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
     game_overlay = GameOverlay(bot_a, bot_b)
     game_server = uvicorn.Server(uvicorn.Config(
         create_overlay_app(game_overlay.state), host="127.0.0.1", port=port + 1,
-        log_level="warning",
+        log_level="warning", timeout_graceful_shutdown=3,
     ))
     game_server_task = asyncio.create_task(game_server.serve())
 
@@ -784,6 +787,9 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
     except Exception:
         logger.exception("Fatal error in showdown")
     finally:
+        # Should anything hold the process up once it's done, print every
+        # thread's stack (to see what) and exit
+        faulthandler.dump_traceback_later(30, exit=True)
         stats_client.stop()
         stats_task.cancel()
         try:
@@ -794,6 +800,7 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
         game_server.should_exit = True
         await server_task
         await game_server_task
+        logger.info("Showdown shut down")
 
 
 async def _wait_any(*events: asyncio.Event) -> None:
@@ -1585,7 +1592,7 @@ async def run_preview(port: int, bot_a: BotInfo | None, bot_b: BotInfo | None) -
     game_overlay = GameOverlay(a, b)
     game_server = uvicorn.Server(uvicorn.Config(
         create_overlay_app(game_overlay.state), host="127.0.0.1", port=port + 1,
-        log_level="warning",
+        log_level="warning", timeout_graceful_shutdown=3,
     ))
     game_server_task = asyncio.create_task(game_server.serve())
 
