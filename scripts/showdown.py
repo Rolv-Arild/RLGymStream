@@ -5,6 +5,7 @@ Usage:
 
 Runs three best-of-7 series (1v1, 3v3, 2v2 in that order).
 First bot to win 2 of the 3 series crowns their maker Master Chef.
+A 10-goal lead ends a game (the mercy rule; the 24/7 stream's is 8).
 
 No database or rating updates — purely an exhibition match.
 
@@ -114,6 +115,7 @@ class GameResult:
     score_orange: int = 0
     winner: str = ""  # "blue" or "orange"
     map_name: str = ""
+    mercy: bool = False  # ended early by the mercy rule
 
 
 @dataclass
@@ -438,6 +440,7 @@ async def run_game(
                     flat.MatchPhase.Active, flat.MatchPhase.Kickoff, flat.MatchPhase.GoalScored,
                 ):
                     logger.info("Mercy: %d-%d", score_blue, score_orange)
+                    result.mercy = True
                     result.score_blue = score_blue
                     result.score_orange = score_orange
                     result.winner = "blue" if score_blue > score_orange else "orange"
@@ -500,6 +503,10 @@ TIMINGS = {
     "scorecard": 40,       # the post-game scoreboard with the series score
     "series_result": 45,
 }
+# A lead of this many goals ends a game (not in a dry run, whose games end at
+# the first goal)
+MERCY_GOAL_DIFF = 10
+
 QUICK_TIMINGS = {
     "opening": 10, "matchup": 5, "series_intro": 5, "pregame": 5,
     "celebration": 4, "scorecard": 8, "series_result": 5,
@@ -705,8 +712,10 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
                 game_result = await run_game(
                     manager, bot_a, bot_b, team_size, chosen_map, a_is_blue,
                     on_phase=_on_phase, first_to_one=quick, launcher=launcher,
-                    stats_client=stats_client,
+                    stats_client=stats_client, mercy_diff=0 if quick else MERCY_GOAL_DIFF,
                 )
+                # The players' stats as the game ended, for the score card
+                postgame_stats = _postgame_stats(stats_client, game_overlay.stats_keys())
 
                 # Determine who won in terms of A/B
                 if game_result.winner == "draw":
@@ -726,10 +735,11 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
                 series.games.append(game_result)
 
                 logger.info(
-                    "  Result: %d-%d → %s wins (series: %d-%d)",
+                    "  Result: %d-%d → %s wins (series: %d-%d)%s",
                     game_result.score_blue, game_result.score_orange,
                     bot_a.name if game_winner_ab == "a" else bot_b.name,
                     series.wins_a, series.wins_b,
+                    " (mercy rule)" if game_result.mercy else "",
                 )
 
                 # ── Postgame: the game's celebration, then the score card
@@ -739,10 +749,13 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
                 state.series_states[mode] = asdict(series)
                 state.bump()
                 game_overlay.game_over(game_result, _series_line(series))
-                await _sleep(t["celebration"], stop)
+                if game_result.mercy:
+                    # Stopped, so there's no in-game celebration: straight to the score card
+                    game_overlay.match.match_label = f"Game {series.current_game} · Mercy rule"
+                else:
+                    await _sleep(t["celebration"], stop)
 
-                game_overlay.show_scoreboard(
-                    _postgame_stats(stats_client, game_overlay.stats_keys()))
+                game_overlay.show_scoreboard(postgame_stats)
                 state.phase = "scorecard"
                 state.bump()
                 await _sleep(t["scorecard"], stop)
