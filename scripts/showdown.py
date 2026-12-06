@@ -116,6 +116,7 @@ class GameResult:
     winner: str = ""  # "blue" or "orange"
     map_name: str = ""
     mercy: bool = False  # ended early by the mercy rule
+    stopped: bool = False  # ended by this script (the mercy rule or --first-to)
 
 
 @dataclass
@@ -359,9 +360,12 @@ async def run_game(
     first_to_one: bool = False,
     launcher: flat.Launcher = flat.Launcher.Epic,
     stats_client: StatsApiClient | None = None,
+    first_to: int = 0,
 ) -> GameResult:
     """Launch a single game and return the result.  *first_to_one* ends
-    it at the first goal (the game's own max-score mutator)."""
+    it at the first goal (the game's own max-score mutator); *first_to* stops
+    it when a team reaches that many goals (for tests: the game has no
+    first-to-2 setting)."""
     blue_bot = bot_a if a_is_blue else bot_b
     orange_bot = bot_b if a_is_blue else bot_a
 
@@ -435,12 +439,16 @@ async def run_game(
                     elif t.team_index == 1:
                         score_orange = t.score
 
-                # Mercy rule
-                if mercy_diff > 0 and abs(score_blue - score_orange) >= mercy_diff and phase in (
+                # Mercy rule, or a team at --first-to: stop the game
+                mercy = mercy_diff > 0 and abs(score_blue - score_orange) >= mercy_diff
+                reached = first_to > 0 and max(score_blue, score_orange) >= first_to
+                if (mercy or reached) and phase in (
                     flat.MatchPhase.Active, flat.MatchPhase.Kickoff, flat.MatchPhase.GoalScored,
                 ):
-                    logger.info("Mercy: %d-%d", score_blue, score_orange)
-                    result.mercy = True
+                    logger.info("%s: %d-%d", "Mercy" if mercy else f"First to {first_to}",
+                                score_blue, score_orange)
+                    result.mercy = mercy
+                    result.stopped = True
                     result.score_blue = score_blue
                     result.score_orange = score_orange
                     result.winner = "blue" if score_blue > score_orange else "orange"
@@ -516,11 +524,17 @@ QUICK_TIMINGS = {
 async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = False,
                        resume: dict[str, tuple[int, int]] | None = None,
                        skip_opening: bool = False,
-                       launcher: flat.Launcher = flat.Launcher.Epic) -> None:
+                       launcher: flat.Launcher = flat.Launcher.Epic,
+                       best_of: int | None = None, first_to: int = 0,
+                       opening_seconds: float | None = None) -> None:
+    """Run the showdown.  *best_of*, *first_to* (stop each game when a team
+    reaches that many goals) and *opening_seconds* are for rehearsals."""
     # Quick mode (a dry run): one game per mode, each ending at the first
     # goal, short delays, and exit shortly after the final screen
-    best_of = 1 if quick else 7
-    t = QUICK_TIMINGS if quick else TIMINGS
+    best_of = best_of or (1 if quick else 7)
+    t = dict(QUICK_TIMINGS if quick else TIMINGS)
+    if opening_seconds is not None:
+        t["opening"] = opening_seconds
 
     if quick:
         logger.info("⚡ Quick mode: Bo%d series, short delays", best_of)
@@ -531,7 +545,7 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
     state.bot_a = _bot_dict(bot_a)
     state.bot_b = _bot_dict(bot_b)
     for mode, _ in SERIES_MODES:
-        state.series_states[mode] = asdict(SeriesState(mode=mode))
+        state.series_states[mode] = asdict(SeriesState(mode=mode, best_of=best_of))
 
     # Starting the showdown from the matchup screen: Enter in this console,
     # or Start on the control page
@@ -713,6 +727,7 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
                     manager, bot_a, bot_b, team_size, chosen_map, a_is_blue,
                     on_phase=_on_phase, first_to_one=quick, launcher=launcher,
                     stats_client=stats_client, mercy_diff=0 if quick else MERCY_GOAL_DIFF,
+                    first_to=first_to,
                 )
                 # The players' stats as the game ended, for the score card
                 postgame_stats = _postgame_stats(stats_client, game_overlay.stats_keys())
@@ -749,9 +764,10 @@ async def run_showdown(bot_a: BotInfo, bot_b: BotInfo, port: int, quick: bool = 
                 state.series_states[mode] = asdict(series)
                 state.bump()
                 game_overlay.game_over(game_result, _series_line(series))
-                if game_result.mercy:
+                if game_result.stopped:
                     # Stopped, so there's no in-game celebration: straight to the score card
-                    game_overlay.match.match_label = f"Game {series.current_game} · Mercy rule"
+                    if game_result.mercy:
+                        game_overlay.match.match_label = f"Game {series.current_game} · Mercy rule"
                 else:
                     await _sleep(t["celebration"], stop)
 
@@ -1261,21 +1277,56 @@ function _allLayers() {
     ];
 }
 
-function _hideAll() {
+function _hide(el) {
+    el.style.opacity = "0";
+    el.style.display = "none";
+    el.style.zIndex = "";
+    el.classList.remove("active");
+}
+
+function _hideAll(except) {
     for (const el of _allLayers()) {
-        el.style.opacity = "0";
-        el.style.display = "none";
-        el.classList.remove("active");
+        if (el !== except) _hide(el);
     }
 }
 
+// The opaque full-screen screens.  Going from one to another crossfades: the
+// new screen shows at once underneath while the old one fades out on top, so
+// the game never shows through (as on the 24/7 stream).
+const FULL_SCREEN = new Set(["idle", "matchup", "series_intro", "pregame", "series_result", "final_result"]);
+let _fadingOut = null;  // the old screen of a crossfade, until the new one shows
+
 function _show(el, display) {
     display = display || "flex";
+    const old = _fadingOut;
+    _fadingOut = null;
+    if (old && old !== el) {
+        el.style.transition = "none";
+        el.style.display = display;
+        el.style.opacity = "1";
+        el.style.zIndex = "1";
+        el.classList.add("active");
+        old.style.zIndex = "2";
+        void el.offsetHeight;
+        el.style.transition = "";
+        old.style.opacity = "0";
+        setTimeout(() => {
+            if (old !== _currentLayer()) _hide(old);
+            el.style.zIndex = "";
+        }, FADE + 150);
+        return;
+    }
     el.style.display = display;
     void el.offsetHeight;
     el.style.opacity = "1";
     el.classList.add("active");
 }
+
+function _layerFor(group) {
+    return document.getElementById("layer-" + group);  // null for the games
+}
+
+function _currentLayer() { return _layerFor(_curPhase); }
 
 // The games themselves show the 24/7 overlay (in the iframe) only
 function phaseGroup(p) {
@@ -1301,7 +1352,10 @@ window.renderState = function(state) {
     const curSeries = state.series_states[state.current_series] || {};
 
     if (pg !== _curPhase) {
-        _hideAll();
+        const oldEl = _layerFor(_curPhase);
+        const crossfade = oldEl && FULL_SCREEN.has(_curPhase) && FULL_SCREEN.has(pg);
+        _fadingOut = crossfade ? oldEl : null;
+        _hideAll(_fadingOut);
         _curPhase = pg;
     }
 
@@ -1746,6 +1800,13 @@ def main():
                         help="Which Rocket League install to start (default: epic)")
     parser.add_argument("--skip-opening", action="store_true",
                         help="Skip the opening countdown screen")
+    # For rehearsals
+    parser.add_argument("--best-of", type=int, metavar="N",
+                        help="Rehearsal: best-of-N series (default: 7)")
+    parser.add_argument("--first-to", type=int, default=0, metavar="N",
+                        help="Rehearsal: stop each game when a team reaches N goals")
+    parser.add_argument("--opening-seconds", type=float, metavar="S",
+                        help="Rehearsal: length of the opening countdown (default: 180)")
     args = parser.parse_args()
 
     bot_a = BotInfo.from_toml(Path(args.bot_a)) if args.bot_a else None
@@ -1773,7 +1834,9 @@ def main():
         launcher = flat.Launcher.Steam if args.launcher == "steam" else flat.Launcher.Epic
         asyncio.run(run_showdown(bot_a, bot_b, args.overlay_port, quick=args.quick,
                                  resume=resume, skip_opening=args.skip_opening,
-                                 launcher=launcher))
+                                 launcher=launcher, best_of=args.best_of,
+                                 first_to=args.first_to,
+                                 opening_seconds=args.opening_seconds))
 
 
 if __name__ == "__main__":
